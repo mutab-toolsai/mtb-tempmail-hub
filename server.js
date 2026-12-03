@@ -38,12 +38,13 @@ if (process.env.DATABASE_URL || process.env.PGHOST) {
   const { Pool } = require('pg');
   pool = new Pool({ connectionString: process.env.DATABASE_URL || undefined, ssl: { rejectUnauthorized: false }, max: 3 });
 }
-const KEYS = ['config', 'announcements', 'maintenance', 'update'];
+const KEYS = ['config', 'announcements', 'maintenance', 'update', 'server'];
 const DEFAULTS = {
   config: { features: {}, texts: {} },
   announcements: [],
   maintenance: { on: false, message: '' },
   update: null,
+  server: { state: 'running', message: '' },
 };
 const mem = {}; // fallback when no database
 
@@ -100,10 +101,10 @@ function safeEq(a, b) {
 
 // ---- public config ----
 async function publicConfig() {
-  const [config, anns, maint, upd] = await Promise.all(KEYS.map(getKv));
+  const [config, anns, maint, upd, srv] = await Promise.all(KEYS.map(getKv));
   const now = Date.now();
   const active = (anns || []).filter((a) => a.active !== false && (!a.expires || new Date(a.expires).getTime() > now));
-  return { ts: now, config: config || DEFAULTS.config, announcements: active, maintenance: maint || DEFAULTS.maintenance, update: upd };
+  return { ts: now, config: config || DEFAULTS.config, announcements: active, maintenance: maint || DEFAULTS.maintenance, update: upd, server: srv || DEFAULTS.server };
 }
 
 async function stats() {
@@ -129,7 +130,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, { versionCode: 3, versionName: '1.2', notes: '• خيارات الحساب في قسم المستخدمين: عرض كل المعلومات، نسخ، تصدير txt، ترقية إلى مطور أو إرجاع إلى مستخدم، وحذف.', apk: ['https://mtb-tempmail-hub.onrender.com/update/1-TempMailAdmin-1.2.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/1-TempMailAdmin-1.2.apk'] }, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, { versionCode: 4, versionName: '1.3', notes: '• قسم جديد: التحكم بالخادم. أزرار إيقاف الخادم وإعادة تشغيله وتحديثه وتشغيله مع تنبيه يظهر للمستخدمين في التطبيق.', apk: ['https://mtb-tempmail-hub.onrender.com/update/4-TempMailAdmin-1.3.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/4-TempMailAdmin-1.3.apk'] }, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
@@ -174,9 +175,9 @@ async function handle(req, res) {
     if (!mailReady()) return json(res, 503, { error: 'email not configured' });
     if (!rate('sm:' + email, 1, 60e3)) return json(res, 429, { error: 'wait a minute' });
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-    await pool.query("insert into pending_signups(email,name,pw_hash,code_hash,install_id,app_version,expires,attempts) values($1,$2,$3,$4,$5,$6,now()+interval '10 minutes',0) on conflict(email) do update set name=excluded.name, pw_hash=excluded.pw_hash, code_hash=excluded.code_hash, install_id=excluded.install_id, app_version=excluded.app_version, expires=excluded.expires, attempts=0",
+    await pool.query("insert into pending_signups(email,name,pw_hash,code_hash,install_id,app_version,expires,attempts) values($1,$2,$3,$4,$5,$6,now()+interval '30 minutes',0) on conflict(email) do update set name=excluded.name, pw_hash=excluded.pw_hash, code_hash=excluded.code_hash, install_id=excluded.install_id, app_version=excluded.app_version, expires=excluded.expires, attempts=0",
       [email, name, hashPw(pw), sha(code), String(b.installId || '').slice(0, 64), String(b.appVersion || '').slice(0, 20)]);
-    try { await sendMail(email, 'رمز التحقق لتطبيق Temp Mail Generator', 'رمز التحقق الخاص بك: ' + code + '\nصالح لمدة 10 دقائق.\nإذا لم تطلب إنشاء حساب فتجاهل هذه الرسالة.'); }
+    try { await sendMail(email, 'رمز التحقق لتطبيق Temp Mail Generator', 'رمز التحقق الخاص بك: ' + code + '\nصالح لمدة 30 دقيقة.\nإذا لم تجد الرسالة فتحقق من مجلد الرسائل غير المرغوبة (Spam/Junk).\nإذا لم تطلب إنشاء حساب فتجاهل هذه الرسالة.'); }
     catch (e) { return json(res, 502, { error: 'email send failed' }); }
     return json(res, 200, { ok: true, pending: true });
   }
@@ -284,7 +285,7 @@ button.d{border-color:#b00020;color:#b00020}section{background:#fff;border-radiu
 const $=s=>document.querySelector(s);const st=m=>{$('#st').textContent=m};
 async function api(path,opt){const r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'}},opt||{}));let j={};try{j=await r.json()}catch(e){}if(r.status===401&&path!=='/admin/login'){showLogin();throw new Error('auth')}if(!r.ok)throw new Error(j.error||('خطأ '+r.status));return j}
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const TABS=[['dash','الإحصائيات'],['ann','الإعلانات'],['cfg','الإعدادات عن بعد'],['mnt','وضع الصيانة'],['upd','التحديثات'],['usr','حسابات المستخدمين']];
+const TABS=[['dash','الإحصائيات'],['ann','الإعلانات'],['cfg','الإعدادات عن بعد'],['mnt','وضع الصيانة'],['srv','الخادم'],['upd','التحديثات'],['usr','حسابات المستخدمين']];
 function showLogin(){$('#app').hidden=true;$('#login').hidden=false;$('#pw').focus()}
 function buildTabs(){$('#tabs').innerHTML=TABS.map(t=>'<button role="tab" aria-selected="false" data-t="'+t[0]+'">'+t[1]+'</button>').join('')+'<button id="out">خروج</button>';
 document.querySelectorAll('#tabs [data-t]').forEach(b=>b.onclick=()=>open(b.dataset.t));$('#out').onclick=async()=>{await api('/admin/api/logout');showLogin()}}
@@ -306,6 +307,7 @@ $('#sv').onclick=save;$('#af').onclick=()=>{const k=$('#nf').value.trim();if(!/^
 $('#at2').onclick=()=>{const k=$('#nt').value.trim();if(!/^[a-z0-9_]{2,40}$/.test(k))return st('المفتاح: أحرف إنجليزية صغيرة وأرقام وشرطة سفلية');read();c.texts[k]='';save()};
 document.querySelectorAll('[data-df]').forEach(b=>b.onclick=()=>{read();delete c.features[b.dataset.df];save()});document.querySelectorAll('[data-dt]').forEach(b=>b.onclick=()=>{read();delete c.texts[b.dataset.dt];save()})},
 async mnt(){const m=(await api('/admin/api/kv/maintenance')).value||{on:false,message:''};$('#view').innerHTML='<section><h2>وضع الصيانة</h2><label><input type="checkbox" id="mo" '+(m.on?'checked':'')+'> تفعيل وضع الصيانة (يظهر للمستخدمين رسالة بدل التطبيق)</label><label for="mm">رسالة الصيانة</label><textarea id="mm">'+esc(m.message)+'</textarea><p><button class="p" id="ms">حفظ</button></p></section>';$('#ms').onclick=async()=>{await api('/admin/api/kv/maintenance',{method:'PUT',body:JSON.stringify({value:{on:$('#mo').checked,message:$('#mm').value}})});st('تم الحفظ')}},
+async srv(){const m=(await api('/admin/api/kv/server')).value||{state:'running',message:''};const N={running:'يعمل',stopped:'متوقف',restarting:'إعادة تشغيل',updating:'قيد التحديث'};$('#view').innerHTML='<section><h2>التحكم بالخادم</h2><p>الحالة الحالية: <strong>'+(N[m.state]||m.state)+'</strong></p><p>عند الإيقاف أو إعادة التشغيل أو التحديث يظهر في التطبيق تنبيه بأن الخادم تحت إجراء من المطورين ويطلب الانتظار. هذه الأزرار تضبط حالة وإشعار التطبيق فقط ولا توقف الجهاز الفعلي.</p><label for="sm">رسالة اختيارية للمستخدمين</label><textarea id="sm">'+esc(m.message)+'</textarea><p><button class="p" data-s="stopped">إيقاف الخادم</button> <button class="p" data-s="restarting">إعادة تشغيل الخادم</button> <button class="p" data-s="updating">تحديث الخادم</button> <button class="p" data-s="running">تشغيل الخادم</button></p></section>';document.querySelectorAll('#view [data-s]').forEach(b=>b.onclick=async()=>{await api('/admin/api/kv/server',{method:'PUT',body:JSON.stringify({value:{state:b.dataset.s,message:$('#sm').value,at:Date.now()}})});st('تم تغيير حالة الخادم');open('srv')})},
 async upd(){const u=(await api('/admin/api/kv/update')).value||{versionCode:0,versionName:'',notes:'',apk:[],minVersion:0};$('#view').innerHTML='<section><h2>إدارة التحديثات</h2><p>ارفع ملف APK في مستودع GitHub ثم ضع الرابط هنا. التحديث يصل للتطبيق من زر التحقق من التحديثات.</p><label for="uc">رقم الإصدار (versionCode)</label><input type="number" id="uc" value="'+(u.versionCode||0)+'"><label for="un">اسم الإصدار</label><input type="text" id="un" value="'+esc(u.versionName)+'"><label for="uo">ملاحظات التحديث</label><textarea id="uo">'+esc(u.notes)+'</textarea><label for="ua">روابط APK (رابط في كل سطر)</label><textarea id="ua">'+esc((u.apk||[]).join('\\n'))+'</textarea><label for="um">أدنى إصدار مسموح (إجباري: أي إصدار أقل منه يجبر على التحديث، صفر لإيقافه)</label><input type="number" id="um" value="'+(u.minVersion||0)+'"><p><button class="p" id="us">نشر التحديث</button></p></section>';
 $('#us').onclick=async()=>{const apk=$('#ua').value.split('\\n').map(s=>s.trim()).filter(Boolean);if(!apk.length)return st('أضف رابط APK واحد على الأقل');await api('/admin/api/kv/update',{method:'PUT',body:JSON.stringify({value:{versionCode:+$('#uc').value,versionName:$('#un').value,notes:$('#uo').value,apk:apk,minVersion:+$('#um').value||0}})});st('تم نشر التحديث')}},
 async usr(){const l=(await api('/admin/api/users')).users;const NL=String.fromCharCode(10);$('#view').innerHTML='<section><h2>حسابات المستخدمين</h2><p>اختر حسابا لفتح خياراته. تظهر بيانات الملف الشخصي فقط ولا يوجد أي وصول للبريد.</p>'+(l.length?l.map((u,i)=>'<p><button data-i="'+i+'">'+esc(u.name||'بدون اسم')+' - '+esc(u.email)+' - '+(u.role==='developer'?'مطور':'مستخدم')+'</button></p>').join(''):'<p>لا يوجد مستخدمون مسجلون بعد</p>')+'</section><section id="ud" tabindex="-1"></section>';
