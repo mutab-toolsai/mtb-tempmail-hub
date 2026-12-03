@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const ALLOWED = ['api.mail.tm', 'api.mail.gw', 'api.guerrillamail.com'];
 const PORT = process.env.PORT || 3000;
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('s:' + ADMIN_PASSWORD).digest('hex');
 let pool = null;
@@ -27,6 +28,7 @@ async function initDb() {
   await pool.query('create table if not exists kv(key text primary key, value jsonb not null)');
   await pool.query('create table if not exists installs(id text primary key, version int, version_name text, android text, first_seen timestamptz default now(), last_seen timestamptz default now(), pings int default 1)');
   await pool.query('create table if not exists app_users(id text primary key, name text, email text, photo text, provider text, created timestamptz default now(), last_login timestamptz default now())');
+  for (const c of ["role text default 'user'", 'session_hash text', 'install_id text', 'app_version text']) await pool.query('alter table app_users add column if not exists ' + c);
 }
 async function getKv(k) {
   if (!pool) return mem[k] !== undefined ? mem[k] : DEFAULTS[k];
@@ -125,6 +127,29 @@ async function handle(req, res) {
     return json(res, 200, { ok: true });
   }
 
+  if (p === '/api/user' && req.method === 'POST') {
+    if (!GOOGLE_CLIENT_ID || !pool) return json(res, 503, { error: 'sign-in not configured' });
+    const b = await readJson(req);
+    let t = null;
+    try { const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(b.idToken || ''))); if (r.ok) t = await r.json(); } catch (e) {}
+    if (!t || t.aud !== GOOGLE_CLIENT_ID || !t.sub || String(t.email_verified) !== 'true') return json(res, 401, { error: 'invalid token' });
+    const session = crypto.randomBytes(24).toString('hex');
+    const hash = crypto.createHash('sha256').update(session).digest('hex');
+    const row = (await pool.query(
+      "insert into app_users(id,name,email,photo,provider,session_hash,install_id,app_version) values($1,$2,$3,$4,'google',$5,$6,$7) on conflict(id) do update set name=excluded.name, email=excluded.email, photo=excluded.photo, last_login=now(), session_hash=excluded.session_hash, install_id=excluded.install_id, app_version=excluded.app_version returning name,email,photo,role",
+      [String(t.sub), String(t.name || '').slice(0, 120), String(t.email || '').slice(0, 200), String(t.picture || '').slice(0, 500), hash, String(b.installId || '').slice(0, 64), String(b.appVersion || '').slice(0, 20)])).rows[0];
+    return json(res, 200, { user: row, session });
+  }
+  if (p === '/api/me' && (req.method === 'GET' || req.method === 'DELETE')) {
+    const s = String(req.headers['x-session'] || '');
+    if (!pool || !/^[a-f0-9]{48}$/.test(s)) return json(res, 401, { error: 'no session' });
+    const hash = crypto.createHash('sha256').update(s).digest('hex');
+    if (req.method === 'DELETE') { await pool.query('delete from app_users where session_hash=$1', [hash]); return json(res, 200, { ok: true }); }
+    const r = await pool.query('select name,email,photo,role from app_users where session_hash=$1', [hash]);
+    if (!r.rows.length) return json(res, 401, { error: 'no session' });
+    return json(res, 200, { user: r.rows[0] });
+  }
+
   // admin
   if (p === '/admin' || p === '/admin/') return send(res, 200, ADMIN_HTML, 'text/html; charset=utf-8');
   if (p === '/admin/login' && req.method === 'POST') {
@@ -147,8 +172,10 @@ async function handle(req, res) {
     }
     if (p === '/admin/api/users' && req.method === 'GET') {
       if (!pool) return json(res, 200, { users: [] });
-      return json(res, 200, { users: (await pool.query('select id,name,email,photo,provider,created,last_login from app_users order by last_login desc limit 500')).rows });
+      return json(res, 200, { users: (await pool.query('select id,name,email,photo,provider,role,install_id,app_version,created,last_login from app_users order by last_login desc limit 500')).rows });
     }
+    const rm = p.match(/^\/admin\/api\/users\/([A-Za-z0-9_-]+)\/role$/);
+    if (rm && req.method === 'PUT') { const b = await readJson(req); const role = b.role === 'developer' ? 'developer' : 'user'; if (pool) await pool.query('update app_users set role=$1 where id=$2', [role, rm[1]]); return json(res, 200, { ok: true, role }); }
     const um = p.match(/^\/admin\/api\/users\/([A-Za-z0-9_-]+)$/);
     if (um && req.method === 'DELETE') { if (pool) await pool.query('delete from app_users where id=$1', [um[1]]); return json(res, 200, { ok: true }); }
     return json(res, 404, { error: 'not found' });
@@ -208,8 +235,13 @@ document.querySelectorAll('[data-df]').forEach(b=>b.onclick=()=>{read();delete c
 async mnt(){const m=(await api('/admin/api/kv/maintenance')).value||{on:false,message:''};$('#view').innerHTML='<section><h2>وضع الصيانة</h2><label><input type="checkbox" id="mo" '+(m.on?'checked':'')+'> تفعيل وضع الصيانة (يظهر للمستخدمين رسالة بدل التطبيق)</label><label for="mm">رسالة الصيانة</label><textarea id="mm">'+esc(m.message)+'</textarea><p><button class="p" id="ms">حفظ</button></p></section>';$('#ms').onclick=async()=>{await api('/admin/api/kv/maintenance',{method:'PUT',body:JSON.stringify({value:{on:$('#mo').checked,message:$('#mm').value}})});st('تم الحفظ')}},
 async upd(){const u=(await api('/admin/api/kv/update')).value||{versionCode:0,versionName:'',notes:'',apk:[],minVersion:0};$('#view').innerHTML='<section><h2>إدارة التحديثات</h2><p>ارفع ملف APK في مستودع GitHub ثم ضع الرابط هنا. التحديث يصل للتطبيق من زر التحقق من التحديثات.</p><label for="uc">رقم الإصدار (versionCode)</label><input type="number" id="uc" value="'+(u.versionCode||0)+'"><label for="un">اسم الإصدار</label><input type="text" id="un" value="'+esc(u.versionName)+'"><label for="uo">ملاحظات التحديث</label><textarea id="uo">'+esc(u.notes)+'</textarea><label for="ua">روابط APK (رابط في كل سطر)</label><textarea id="ua">'+esc((u.apk||[]).join('\\n'))+'</textarea><label for="um">أدنى إصدار مسموح (إجباري: أي إصدار أقل منه يجبر على التحديث، صفر لإيقافه)</label><input type="number" id="um" value="'+(u.minVersion||0)+'"><p><button class="p" id="us">نشر التحديث</button></p></section>';
 $('#us').onclick=async()=>{const apk=$('#ua').value.split('\\n').map(s=>s.trim()).filter(Boolean);if(!apk.length)return st('أضف رابط APK واحد على الأقل');await api('/admin/api/kv/update',{method:'PUT',body:JSON.stringify({value:{versionCode:+$('#uc').value,versionName:$('#un').value,notes:$('#uo').value,apk:apk,minVersion:+$('#um').value||0}})});st('تم نشر التحديث')}},
-async usr(){const l=(await api('/admin/api/users')).users;$('#view').innerHTML='<section><h2>حسابات المستخدمين</h2>'+(l.length?'<table><tr><th>الاسم</th><th>البريد</th><th>آخر دخول</th><th></th></tr>'+l.map(u=>'<tr><td>'+esc(u.name)+'</td><td>'+esc(u.email)+'</td><td>'+esc(u.last_login)+'</td><td><button class="d" data-u="'+esc(u.id)+'">حذف</button></td></tr>').join('')+'</table>':'<p>لا يوجد مستخدمون مسجلون بعد</p>')+'</section>';
-document.querySelectorAll('[data-u]').forEach(b=>b.onclick=async()=>{if(!confirm('حذف سجل هذا المستخدم؟'))return;await api('/admin/api/users/'+b.dataset.u,{method:'DELETE'});st('تم الحذف');open('usr')})}};
+async usr(){const l=(await api('/admin/api/users')).users;const NL=String.fromCharCode(10);$('#view').innerHTML='<section><h2>حسابات المستخدمين</h2><p>اختر حسابا لفتح خياراته. تظهر بيانات الملف الشخصي فقط ولا يوجد أي وصول للبريد.</p>'+(l.length?l.map((u,i)=>'<p><button data-i="'+i+'">'+esc(u.name||'بدون اسم')+' - '+esc(u.email)+' - '+(u.role==='developer'?'مطور':'مستخدم')+'</button></p>').join(''):'<p>لا يوجد مستخدمون مسجلون بعد</p>')+'</section><section id="ud" tabindex="-1"></section>';
+const info=u=>['الاسم: '+(u.name||''),'البريد: '+(u.email||''),'الصورة: '+(u.photo||'لا يوجد'),'الرتبة: '+(u.role==='developer'?'مطور':'مستخدم'),'المعرف: '+u.id,'طريقة الدخول: '+(u.provider||''),'تاريخ التسجيل: '+(u.created||''),'آخر دخول: '+(u.last_login||''),'معرف التثبيت: '+(u.install_id||'غير معروف'),'إصدار التطبيق: '+(u.app_version||'غير معروف')].join(NL);
+document.querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>{const u=l[+b.dataset.i];const d=$('#ud');d.innerHTML='<h3>خيارات: '+esc(u.name||u.email)+'</h3><pre id="inf" style="white-space:pre-wrap">'+esc(info(u))+'</pre><p><button id="cp">نسخ كل المعلومات</button> <button id="ex">تصدير ملف txt</button> <button id="rl">'+(u.role==='developer'?'إرجاع إلى مستخدم':'ترقية إلى مطور')+'</button> <button class="d" id="dl">حذف الحساب</button></p>';d.focus();st('تم فتح خيارات الحساب');
+$('#cp').onclick=async()=>{try{await navigator.clipboard.writeText(info(u));st('تم نسخ المعلومات')}catch(e){st('تعذر النسخ')}};
+$('#ex').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([info(u)],{type:'text/plain;charset=utf-8'}));a.download='user-'+u.id+'.txt';a.click();st('تم تصدير الملف')};
+$('#rl').onclick=async()=>{await api('/admin/api/users/'+u.id+'/role',{method:'PUT',body:JSON.stringify({role:u.role==='developer'?'user':'developer'})});st('تم تغيير الرتبة');open('usr')};
+$('#dl').onclick=async()=>{if(!confirm('حذف سجل هذا المستخدم نهائيا؟'))return;await api('/admin/api/users/'+u.id,{method:'DELETE'});st('تم الحذف');open('usr')}})}};
 async function start(){try{await api('/admin/api/db');$('#login').hidden=true;$('#app').hidden=false;buildTabs();open('dash')}catch(e){showLogin()}}
 $('#go').onclick=async()=>{try{await api('/admin/login',{method:'POST',body:JSON.stringify({password:$('#pw').value})});$('#pw').value='';start()}catch(e){st(e.message)}};
 $('#pw').onkeydown=e=>{if(e.key==='Enter')$('#go').click()};start();
