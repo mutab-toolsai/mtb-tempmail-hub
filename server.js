@@ -1,46 +1,218 @@
-// Small relay for the Temp Mail Generator app: forwards to a fixed list of temp-mail APIs and serves update files.
+// Temp Mail Generator hub: relay + update channel + admin panel (config, announcements, stats, users).
+// Privacy fence: stores only config/content/announcements, anonymous install counts and sign-in profiles. Never mail content.
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const ALLOWED = ['api.mail.tm', 'api.mail.gw', 'api.guerrillamail.com'];
-const UPDATE_DIR = __dirname;
 const PORT = process.env.PORT || 3000;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('s:' + ADMIN_PASSWORD).digest('hex');
+let pool = null;
+if (process.env.DATABASE_URL || process.env.PGHOST) {
+  const { Pool } = require('pg');
+  pool = new Pool({ connectionString: process.env.DATABASE_URL || undefined, ssl: { rejectUnauthorized: false }, max: 3 });
+}
+const KEYS = ['config', 'announcements', 'maintenance', 'update'];
+const DEFAULTS = {
+  config: { features: {}, texts: {} },
+  announcements: [],
+  maintenance: { on: false, message: '' },
+  update: null,
+};
+const mem = {}; // fallback when no database
 
-function send(res, code, body, type) {
-  res.writeHead(code, { 'Content-Type': type || 'text/plain; charset=utf-8' });
-  res.end(body);
+async function initDb() {
+  if (!pool) return;
+  await pool.query('create table if not exists kv(key text primary key, value jsonb not null)');
+  await pool.query('create table if not exists installs(id text primary key, version int, version_name text, android text, first_seen timestamptz default now(), last_seen timestamptz default now(), pings int default 1)');
+  await pool.query('create table if not exists app_users(id text primary key, name text, email text, photo text, provider text, created timestamptz default now(), last_login timestamptz default now())');
+}
+async function getKv(k) {
+  if (!pool) return mem[k] !== undefined ? mem[k] : DEFAULTS[k];
+  const r = await pool.query('select value from kv where key=$1', [k]);
+  return r.rows.length ? r.rows[0].value : DEFAULTS[k];
+}
+async function setKv(k, v) {
+  if (!pool) { mem[k] = v; return; }
+  await pool.query('insert into kv(key,value) values($1,$2) on conflict(key) do update set value=excluded.value', [k, JSON.stringify(v)]);
 }
 
-const server = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url, 'http://x');
-    if (url.pathname === '/' || url.pathname === '/health') return send(res, 200, 'ok');
-    if (url.pathname.startsWith('/update/')) {
-      const name = path.basename(url.pathname);
-      const file = path.join(UPDATE_DIR, name);
-      if (!/^(version\.json|[A-Za-z0-9._-]+\.apk)$/.test(name) || !fs.existsSync(file)) return send(res, 404, 'not found');
-      const type = name.endsWith('.json') ? 'application/json' : name.endsWith('.apk') ? 'application/vnd.android.package-archive' : 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': type, 'Content-Length': fs.statSync(file).size, 'Cache-Control': 'no-cache' });
-      return fs.createReadStream(file).pipe(res);
-    }
-    const m = url.pathname.match(/^\/p\/([^/]+)(\/.*)?$/);
-    if (m) {
-      const host = m[1];
-      if (!ALLOWED.includes(host)) return send(res, 403, 'host not allowed');
-      const target = 'https://' + host + (m[2] || '/') + url.search;
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const body = chunks.length ? Buffer.concat(chunks) : undefined;
-      const headers = {};
-      for (const h of ['content-type', 'authorization', 'accept']) if (req.headers[h]) headers[h] = req.headers[h];
-      const r = await fetch(target, { method: req.method, headers, body: ['GET', 'HEAD'].includes(req.method) ? undefined : body });
-      const buf = Buffer.from(await r.arrayBuffer());
-      res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') || 'application/json' });
-      return res.end(buf);
-    }
-    send(res, 404, 'not found');
-  } catch (e) {
-    send(res, 502, 'relay error: ' + e.message);
+function send(res, code, body, type, extra) {
+  res.writeHead(code, Object.assign({ 'Content-Type': type || 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }, extra || {}));
+  res.end(body);
+}
+const json = (res, code, o, extra) => send(res, code, JSON.stringify(o), 'application/json; charset=utf-8', extra);
+async function readBody(req, max) {
+  const chunks = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > (max || 1e6)) throw new Error('too large'); chunks.push(c); }
+  return Buffer.concat(chunks);
+}
+async function readJson(req) { const b = await readBody(req, 2e5); return b.length ? JSON.parse(b.toString()) : {}; }
+
+// ---- admin session ----
+const sign = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('hex');
+function makeSession() { const exp = Date.now() + 12 * 3600e3; const p = String(exp); return p + '.' + sign(p); }
+function authed(req) {
+  if (!ADMIN_PASSWORD) return false;
+  const m = (req.headers.cookie || '').match(/(?:^|;\s*)sid=([^;]+)/);
+  if (!m) return false;
+  const [p, s] = m[1].split('.');
+  if (!p || !s || sign(p) !== s) return false;
+  return Number(p) > Date.now();
+}
+const attempts = new Map();
+function limited(ip) {
+  const now = Date.now(); const a = (attempts.get(ip) || []).filter((t) => now - t < 600e3);
+  attempts.set(ip, a); return a.length >= 6;
+}
+function safeEq(a, b) {
+  const x = crypto.createHash('sha256').update(a).digest(); const y = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(x, y);
+}
+
+// ---- public config ----
+async function publicConfig() {
+  const [config, anns, maint, upd] = await Promise.all(KEYS.map(getKv));
+  const now = Date.now();
+  const active = (anns || []).filter((a) => a.active !== false && (!a.expires || new Date(a.expires).getTime() > now));
+  return { ts: now, config: config || DEFAULTS.config, announcements: active, maintenance: maint || DEFAULTS.maintenance, update: upd };
+}
+
+async function stats() {
+  if (!pool) return { total: 0, active24h: 0, active7d: 0, byVersion: [], byAndroid: [], note: 'no database' };
+  const q = async (s) => (await pool.query(s)).rows;
+  const t = (await q('select count(*)::int c from installs'))[0].c;
+  const a1 = (await q("select count(*)::int c from installs where last_seen > now() - interval '24 hours'"))[0].c;
+  const a7 = (await q("select count(*)::int c from installs where last_seen > now() - interval '7 days'"))[0].c;
+  const byV = await q('select coalesce(version_name,\'?\') v, count(*)::int c from installs group by 1 order by 2 desc limit 20');
+  const byA = await q('select coalesce(android,\'?\') v, count(*)::int c from installs group by 1 order by 2 desc limit 20');
+  const users = (await q('select count(*)::int c from app_users'))[0].c;
+  return { total: t, active24h: a1, active7d: a7, byVersion: byV, byAndroid: byA, users };
+}
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+  if (p === '/' || p === '/health') return send(res, 200, 'ok');
+
+  // update channel (dynamic from panel if set, else static file)
+  if (p === '/update/version.json') {
+    const u = await getKv('update');
+    if (u) return json(res, 200, u);
   }
+  if (p.startsWith('/update/')) {
+    const name = path.basename(p);
+    const file = path.join(__dirname, name);
+    if (!/^(version\.json|[A-Za-z0-9._-]+\.apk)$/.test(name) || !fs.existsSync(file)) return send(res, 404, 'not found');
+    const type = name.endsWith('.json') ? 'application/json' : 'application/vnd.android.package-archive';
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': fs.statSync(file).size, 'Cache-Control': 'no-cache' });
+    return fs.createReadStream(file).pipe(res);
+  }
+
+  // public app API
+  if (p === '/api/config' && req.method === 'GET') return json(res, 200, await publicConfig(), { 'Cache-Control': 'no-cache' });
+  if (p === '/api/ping' && req.method === 'POST') {
+    const b = await readJson(req);
+    const id = String(b.id || '').slice(0, 64);
+    if (!/^[A-Za-z0-9-]{8,64}$/.test(id)) return json(res, 400, { error: 'bad id' });
+    if (pool) await pool.query(
+      'insert into installs(id,version,version_name,android) values($1,$2,$3,$4) on conflict(id) do update set last_seen=now(), pings=installs.pings+1, version=excluded.version, version_name=excluded.version_name, android=excluded.android',
+      [id, parseInt(b.version) || 0, String(b.versionName || '').slice(0, 20), String(b.android || '').slice(0, 20)]);
+    return json(res, 200, { ok: true });
+  }
+
+  // admin
+  if (p === '/admin' || p === '/admin/') return send(res, 200, ADMIN_HTML, 'text/html; charset=utf-8');
+  if (p === '/admin/login' && req.method === 'POST') {
+    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    if (!ADMIN_PASSWORD) return json(res, 503, { error: 'الإدارة غير مفعلة' });
+    if (limited(ip)) return json(res, 429, { error: 'محاولات كثيرة. انتظر عشر دقائق' });
+    const b = await readJson(req);
+    if (!safeEq(String(b.password || ''), ADMIN_PASSWORD)) { attempts.get(ip).push(Date.now()); return json(res, 401, { error: 'كلمة المرور غير صحيحة' }); }
+    return json(res, 200, { ok: true }, { 'Set-Cookie': 'sid=' + makeSession() + '; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200' });
+  }
+  if (p.startsWith('/admin/api/')) {
+    if (!authed(req)) return json(res, 401, { error: 'غير مسجل الدخول' });
+    if (p === '/admin/api/logout') return json(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; HttpOnly; Secure; Path=/; Max-Age=0' });
+    if (p === '/admin/api/stats') return json(res, 200, await stats());
+    if (p === '/admin/api/db') return json(res, 200, { database: !!pool });
+    const m = p.match(/^\/admin\/api\/kv\/([a-z]+)$/);
+    if (m && KEYS.includes(m[1])) {
+      if (req.method === 'GET') return json(res, 200, { value: await getKv(m[1]) });
+      if (req.method === 'PUT') { const b = await readJson(req); await setKv(m[1], b.value); return json(res, 200, { ok: true }); }
+    }
+    if (p === '/admin/api/users' && req.method === 'GET') {
+      if (!pool) return json(res, 200, { users: [] });
+      return json(res, 200, { users: (await pool.query('select id,name,email,photo,provider,created,last_login from app_users order by last_login desc limit 500')).rows });
+    }
+    const um = p.match(/^\/admin\/api\/users\/([A-Za-z0-9_-]+)$/);
+    if (um && req.method === 'DELETE') { if (pool) await pool.query('delete from app_users where id=$1', [um[1]]); return json(res, 200, { ok: true }); }
+    return json(res, 404, { error: 'not found' });
+  }
+
+  // relay
+  const m = p.match(/^\/p\/([^/]+)(\/.*)?$/);
+  if (m) {
+    const host = m[1];
+    if (!ALLOWED.includes(host)) return send(res, 403, 'host not allowed');
+    const target = 'https://' + host + (m[2] || '/') + url.search;
+    const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readBody(req, 5e6);
+    const headers = {};
+    for (const h of ['content-type', 'authorization', 'accept']) if (req.headers[h]) headers[h] = req.headers[h];
+    const r = await fetch(target, { method: req.method, headers, body });
+    const buf = Buffer.from(await r.arrayBuffer());
+    res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') || 'application/json' });
+    return res.end(buf);
+  }
+  send(res, 404, 'not found');
+}
+
+const ADMIN_HTML = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة تحكم Temp Mail Generator</title>
+<style>body{font-family:system-ui,sans-serif;margin:0;background:#f4f5fb;color:#111;font-size:18px}header{background:#3f51b5;color:#fff;padding:12px 16px}main{padding:16px;max-width:900px;margin:auto}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}nav button,button{font-size:18px;padding:10px 14px;border-radius:8px;border:1px solid #3f51b5;background:#fff;color:#3f51b5;cursor:pointer}nav button[aria-selected=true],button.p{background:#3f51b5;color:#fff}
+button.d{border-color:#b00020;color:#b00020}section{background:#fff;border-radius:10px;padding:14px;margin-bottom:12px}label{display:block;margin:10px 0 4px;font-weight:600}input[type=text],input[type=password],input[type=number],input[type=datetime-local],textarea{width:100%;box-sizing:border-box;font-size:18px;padding:8px;border:1px solid #888;border-radius:6px}textarea{min-height:90px}
+.row{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}.row input[type=text]{flex:1;min-width:140px}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #ddd;padding:6px;text-align:start}#st{padding:8px;font-weight:600}</style></head><body>
+<header><h1 style="margin:0;font-size:22px">لوحة تحكم Temp Mail Generator</h1></header><main>
+<div id="st" role="status" aria-live="polite"></div>
+<section id="login" hidden><h2>تسجيل الدخول</h2><label for="pw">كلمة المرور</label><input id="pw" type="password" autocomplete="current-password"><p><button class="p" id="go">دخول</button></p></section>
+<div id="app" hidden><nav role="tablist" id="tabs"></nav><div id="view"></div></div></main>
+<script>
+const $=s=>document.querySelector(s);const st=m=>{$('#st').textContent=m};
+async function api(path,opt){const r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'}},opt||{}));let j={};try{j=await r.json()}catch(e){}if(r.status===401&&path!=='/admin/login'){showLogin();throw new Error('auth')}if(!r.ok)throw new Error(j.error||('خطأ '+r.status));return j}
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const TABS=[['dash','الإحصائيات'],['ann','الإعلانات'],['cfg','الإعدادات عن بعد'],['mnt','وضع الصيانة'],['upd','التحديثات'],['usr','حسابات المستخدمين']];
+function showLogin(){$('#app').hidden=true;$('#login').hidden=false;$('#pw').focus()}
+function buildTabs(){$('#tabs').innerHTML=TABS.map(t=>'<button role="tab" aria-selected="false" data-t="'+t[0]+'">'+t[1]+'</button>').join('')+'<button id="out">خروج</button>';
+document.querySelectorAll('#tabs [data-t]').forEach(b=>b.onclick=()=>open(b.dataset.t));$('#out').onclick=async()=>{await api('/admin/api/logout');showLogin()}}
+async function open(t){document.querySelectorAll('#tabs [data-t]').forEach(b=>b.setAttribute('aria-selected',b.dataset.t===t));st('جاري التحميل');try{await VIEWS[t]();st('')}catch(e){if(e.message!=='auth')st(e.message)}}
+const VIEWS={
+async dash(){const s=await api('/admin/api/stats');$('#view').innerHTML='<section><h2>الإحصائيات (مجهولة الهوية)</h2><p>إجمالي التثبيتات: '+s.total+'</p><p>نشطون خلال 24 ساعة: '+s.active24h+'</p><p>نشطون خلال 7 أيام: '+s.active7d+'</p><p>المستخدمون المسجلون: '+(s.users||0)+'</p>'+(s.note?'<p>'+s.note+'</p>':'')+'<h3>حسب الإصدار</h3><table>'+(s.byVersion||[]).map(x=>'<tr><td>'+esc(x.v)+'</td><td>'+x.c+'</td></tr>').join('')+'</table><h3>حسب أندرويد</h3><table>'+(s.byAndroid||[]).map(x=>'<tr><td>'+esc(x.v)+'</td><td>'+x.c+'</td></tr>').join('')+'</table></section>'},
+async ann(){const l=(await api('/admin/api/kv/announcements')).value||[];const h=l.map((a,i)=>'<section><strong>'+esc(a.title)+'</strong><p>'+esc(a.body)+'</p><p>'+(a.active!==false?'مفعل':'متوقف')+(a.expires?' حتى '+esc(a.expires):'')+'</p><button data-tg="'+i+'">'+(a.active!==false?'إيقاف':'تفعيل')+'</button> <button class="d" data-del="'+i+'">حذف</button></section>').join('');
+$('#view').innerHTML='<section><h2>إعلان جديد</h2><label for="at">العنوان</label><input type="text" id="at"><label for="ab">النص</label><textarea id="ab"></textarea><label for="ae">ينتهي في (اختياري)</label><input type="datetime-local" id="ae"><p><button class="p" id="aa">نشر الإعلان</button></p></section><h2>الإعلانات الحالية</h2>'+(h||'<p>لا توجد إعلانات</p>');
+const save=async v=>{await api('/admin/api/kv/announcements',{method:'PUT',body:JSON.stringify({value:v})});st('تم الحفظ');open('ann')};
+$('#aa').onclick=()=>{if(!$('#at').value.trim())return st('اكتب العنوان');l.unshift({id:Date.now().toString(36),title:$('#at').value.trim(),body:$('#ab').value,active:true,expires:$('#ae').value?new Date($('#ae').value).toISOString():null,created:new Date().toISOString()});save(l)};
+document.querySelectorAll('[data-tg]').forEach(b=>b.onclick=()=>{const a=l[b.dataset.tg];a.active=a.active===false;save(l)});document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{l.splice(b.dataset.del,1);save(l)})},
+async cfg(){const c=(await api('/admin/api/kv/config')).value||{features:{},texts:{}};c.features=c.features||{};c.texts=c.texts||{};
+const fr=Object.keys(c.features).map(k=>'<div class="row"><label style="margin:0;min-width:160px">'+esc(k)+'<input type="checkbox" data-f="'+esc(k)+'" '+(c.features[k]?'checked':'')+'></label><button class="d" data-df="'+esc(k)+'">حذف</button></div>').join('');
+const tr=Object.keys(c.texts).map(k=>'<div><label for="t_'+esc(k)+'">'+esc(k)+'</label><textarea id="t_'+esc(k)+'" data-t="'+esc(k)+'">'+esc(c.texts[k])+'</textarea><button class="d" data-dt="'+esc(k)+'">حذف</button></div>').join('');
+$('#view').innerHTML='<section><h2>الميزات (تشغيل وإيقاف لكل ميزة)</h2>'+(fr||'<p>لا توجد ميزات</p>')+'<div class="row"><input type="text" id="nf" aria-label="اسم ميزة جديدة" placeholder="اسم الميزة مثل custom_names"><button id="af">إضافة ميزة</button></div></section><section><h2>النصوص والأقسام</h2><p>مفاتيح مقترحة: about, terms, guide, home_notice</p>'+(tr||'<p>لا توجد نصوص</p>')+'<div class="row"><input type="text" id="nt" aria-label="مفتاح نص جديد" placeholder="مفتاح النص"><button id="at2">إضافة نص</button></div></section><p><button class="p" id="sv">حفظ كل التغييرات</button></p>';
+const read=()=>{document.querySelectorAll('[data-f]').forEach(i=>c.features[i.dataset.f]=i.checked);document.querySelectorAll('textarea[data-t]').forEach(i=>c.texts[i.dataset.t]=i.value)};
+const save=async()=>{read();await api('/admin/api/kv/config',{method:'PUT',body:JSON.stringify({value:c})});st('تم الحفظ');open('cfg')};
+$('#sv').onclick=save;$('#af').onclick=()=>{const k=$('#nf').value.trim();if(!/^[a-z0-9_]{2,40}$/.test(k))return st('اسم الميزة: أحرف إنجليزية صغيرة وأرقام وشرطة سفلية');read();c.features[k]=true;save()};
+$('#at2').onclick=()=>{const k=$('#nt').value.trim();if(!/^[a-z0-9_]{2,40}$/.test(k))return st('المفتاح: أحرف إنجليزية صغيرة وأرقام وشرطة سفلية');read();c.texts[k]='';save()};
+document.querySelectorAll('[data-df]').forEach(b=>b.onclick=()=>{read();delete c.features[b.dataset.df];save()});document.querySelectorAll('[data-dt]').forEach(b=>b.onclick=()=>{read();delete c.texts[b.dataset.dt];save()})},
+async mnt(){const m=(await api('/admin/api/kv/maintenance')).value||{on:false,message:''};$('#view').innerHTML='<section><h2>وضع الصيانة</h2><label><input type="checkbox" id="mo" '+(m.on?'checked':'')+'> تفعيل وضع الصيانة (يظهر للمستخدمين رسالة بدل التطبيق)</label><label for="mm">رسالة الصيانة</label><textarea id="mm">'+esc(m.message)+'</textarea><p><button class="p" id="ms">حفظ</button></p></section>';$('#ms').onclick=async()=>{await api('/admin/api/kv/maintenance',{method:'PUT',body:JSON.stringify({value:{on:$('#mo').checked,message:$('#mm').value}})});st('تم الحفظ')}},
+async upd(){const u=(await api('/admin/api/kv/update')).value||{versionCode:0,versionName:'',notes:'',apk:[],minVersion:0};$('#view').innerHTML='<section><h2>إدارة التحديثات</h2><p>ارفع ملف APK في مستودع GitHub ثم ضع الرابط هنا. التحديث يصل للتطبيق من زر التحقق من التحديثات.</p><label for="uc">رقم الإصدار (versionCode)</label><input type="number" id="uc" value="'+(u.versionCode||0)+'"><label for="un">اسم الإصدار</label><input type="text" id="un" value="'+esc(u.versionName)+'"><label for="uo">ملاحظات التحديث</label><textarea id="uo">'+esc(u.notes)+'</textarea><label for="ua">روابط APK (رابط في كل سطر)</label><textarea id="ua">'+esc((u.apk||[]).join('\\n'))+'</textarea><label for="um">أدنى إصدار مسموح (إجباري: أي إصدار أقل منه يجبر على التحديث، صفر لإيقافه)</label><input type="number" id="um" value="'+(u.minVersion||0)+'"><p><button class="p" id="us">نشر التحديث</button></p></section>';
+$('#us').onclick=async()=>{const apk=$('#ua').value.split('\\n').map(s=>s.trim()).filter(Boolean);if(!apk.length)return st('أضف رابط APK واحد على الأقل');await api('/admin/api/kv/update',{method:'PUT',body:JSON.stringify({value:{versionCode:+$('#uc').value,versionName:$('#un').value,notes:$('#uo').value,apk:apk,minVersion:+$('#um').value||0}})});st('تم نشر التحديث')}},
+async usr(){const l=(await api('/admin/api/users')).users;$('#view').innerHTML='<section><h2>حسابات المستخدمين</h2>'+(l.length?'<table><tr><th>الاسم</th><th>البريد</th><th>آخر دخول</th><th></th></tr>'+l.map(u=>'<tr><td>'+esc(u.name)+'</td><td>'+esc(u.email)+'</td><td>'+esc(u.last_login)+'</td><td><button class="d" data-u="'+esc(u.id)+'">حذف</button></td></tr>').join('')+'</table>':'<p>لا يوجد مستخدمون مسجلون بعد</p>')+'</section>';
+document.querySelectorAll('[data-u]').forEach(b=>b.onclick=async()=>{if(!confirm('حذف سجل هذا المستخدم؟'))return;await api('/admin/api/users/'+b.dataset.u,{method:'DELETE'});st('تم الحذف');open('usr')})}};
+async function start(){try{await api('/admin/api/db');$('#login').hidden=true;$('#app').hidden=false;buildTabs();open('dash')}catch(e){showLogin()}}
+$('#go').onclick=async()=>{try{await api('/admin/login',{method:'POST',body:JSON.stringify({password:$('#pw').value})});$('#pw').value='';start()}catch(e){st(e.message)}};
+$('#pw').onkeydown=e=>{if(e.key==='Enter')$('#go').click()};start();
+</script></body></html>`;
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((e) => { try { send(res, 502, 'error: ' + e.message); } catch (x) {} });
 });
-server.listen(PORT, () => console.log('hub listening on ' + PORT));
+initDb().catch((e) => console.log('db init failed', e.message)).finally(() => server.listen(PORT, () => console.log('hub listening on ' + PORT + ', db=' + !!pool)));
