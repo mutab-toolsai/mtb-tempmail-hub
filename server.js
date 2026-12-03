@@ -101,6 +101,9 @@ async function handle(req, res) {
     const u = await getKv('update');
     if (u) return json(res, 200, u);
   }
+  if (p === '/update/admin-version.json') {
+    return json(res, 200, { versionCode: 2, versionName: '1.1', notes: '• تحديث تلقائي للوحة التحكم من داخل التطبيق.\n• زر التحقق من تحديث التطبيق في القائمة الرئيسية.', apk: ['https://mtb-tempmail-hub.onrender.com/update/1-TempMailAdmin-1.1.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/1-TempMailAdmin-1.1.apk'] }, { 'Cache-Control': 'no-cache' });
+  }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
     const file = path.join(__dirname, name);
