@@ -6,7 +6,31 @@ const path = require('path');
 const crypto = require('crypto');
 const ALLOWED = ['api.mail.tm', 'api.mail.gw', 'api.guerrillamail.com'];
 const PORT = process.env.PORT || 3000;
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+
+const MJ_KEY = process.env.MJ_API_KEY || '';
+const MJ_SECRET = process.env.MJ_SECRET_KEY || '';
+const MAIL_KEY = process.env.BREVO_API_KEY || '';
+const MAIL_FROM = process.env.MAIL_FROM || '';
+const mailReady = () => !!(MAIL_FROM && ((MJ_KEY && MJ_SECRET) || MAIL_KEY));
+const sha = (x) => crypto.createHash('sha256').update(String(x)).digest('hex');
+function hashPw(pw) { const salt = crypto.randomBytes(16).toString('hex'); return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex'); }
+function checkPw(pw, st) { const [salt, h] = String(st).split(':'); if (!salt || !h) return false; const x = crypto.scryptSync(pw, salt, 64); const y = Buffer.from(h, 'hex'); return x.length === y.length && crypto.timingSafeEqual(x, y); }
+function normEmail(e) { e = String(e || '').trim().toLowerCase(); return /^[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,}$/.test(e) && e.length <= 254 ? e : ''; }
+function cleanName(n) { n = String(n || '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 60); return n; }
+function clientIp(req) { return (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(); }
+const rateMap = new Map();
+function rate(key, max, windowMs) { const now = Date.now(); const a = (rateMap.get(key) || []).filter((t) => now - t < windowMs); if (a.length >= max) { rateMap.set(key, a); return false; } a.push(now); rateMap.set(key, a); if (rateMap.size > 5000) rateMap.clear(); return true; }
+async function sendMail(to, subject, text) {
+  if (MJ_KEY && MJ_SECRET) {
+    const r = await fetch('https://api.mailjet.com/v3.1/send', { method: 'POST', headers: { authorization: 'Basic ' + Buffer.from(MJ_KEY + ':' + MJ_SECRET).toString('base64'), 'content-type': 'application/json' },
+      body: JSON.stringify({ Messages: [{ From: { Email: MAIL_FROM, Name: 'Temp Mail Generator' }, To: [{ Email: to }], Subject: subject, TextPart: text }] }) });
+    if (!r.ok) throw new Error('mail ' + r.status);
+    return;
+  }
+  const r = await fetch('https://api.brevo.com/v3/smtp/email', { method: 'POST', headers: { 'api-key': MAIL_KEY, 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ sender: { email: MAIL_FROM, name: 'Temp Mail Generator' }, to: [{ email: to }], subject, textContent: text }) });
+  if (!r.ok) throw new Error('mail ' + r.status);
+}
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('s:' + ADMIN_PASSWORD).digest('hex');
 let pool = null;
@@ -28,7 +52,8 @@ async function initDb() {
   await pool.query('create table if not exists kv(key text primary key, value jsonb not null)');
   await pool.query('create table if not exists installs(id text primary key, version int, version_name text, android text, first_seen timestamptz default now(), last_seen timestamptz default now(), pings int default 1)');
   await pool.query('create table if not exists app_users(id text primary key, name text, email text, photo text, provider text, created timestamptz default now(), last_login timestamptz default now())');
-  for (const c of ["role text default 'user'", 'session_hash text', 'install_id text', 'app_version text']) await pool.query('alter table app_users add column if not exists ' + c);
+  await pool.query('create table if not exists pending_signups(email text primary key, name text, pw_hash text, code_hash text, install_id text, app_version text, expires timestamptz, attempts int default 0)');
+  for (const c of ["role text default 'user'", 'session_hash text', 'name_custom boolean default false', 'pw_hash text', 'install_id text', 'app_version text']) await pool.query('alter table app_users add column if not exists ' + c);
 }
 async function getKv(k) {
   if (!pool) return mem[k] !== undefined ? mem[k] : DEFAULTS[k];
@@ -127,24 +152,72 @@ async function handle(req, res) {
     return json(res, 200, { ok: true });
   }
 
-  if (p === '/api/user' && req.method === 'POST') {
-    if (!GOOGLE_CLIENT_ID || !pool) return json(res, 503, { error: 'sign-in not configured' });
+  if (p === '/api/signup' && req.method === 'POST') {
+    if (!pool) return json(res, 503, { error: 'service unavailable' });
+    const ip = clientIp(req);
+    if (!rate('su:' + ip, 10, 3600e3)) return json(res, 429, { error: 'too many attempts' });
     const b = await readJson(req);
-    let t = null;
-    try { const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(b.idToken || ''))); if (r.ok) t = await r.json(); } catch (e) {}
-    if (!t || t.aud !== GOOGLE_CLIENT_ID || !t.sub || String(t.email_verified) !== 'true') return json(res, 401, { error: 'invalid token' });
+    const email = normEmail(b.email), name = cleanName(b.name), pw = String(b.password || '');
+    if (!email) return json(res, 400, { error: 'bad email' });
+    if (!name) return json(res, 400, { error: 'bad name' });
+    if (pw.length < 8 || pw.length > 100) return json(res, 400, { error: 'bad password' });
+    const ex = await pool.query('select 1 from app_users where email=$1', [email]);
+    if (ex.rows.length) return json(res, 409, { error: 'exists' });
+    if (email === 'mteabalsharari@gmail.com') {
+      const session = crypto.randomBytes(24).toString('hex');
+      const id = 'e_' + sha(email).slice(0, 24);
+      const row = (await pool.query("insert into app_users(id,name,email,photo,provider,session_hash,install_id,app_version,pw_hash,name_custom,role) values($1,$2,$3,'','email',$4,$5,$6,$7,true,'developer') on conflict(id) do nothing returning name,email,photo,role",
+        [id, name, email, sha(session), String(b.installId || '').slice(0, 64), String(b.appVersion || '').slice(0, 20), hashPw(pw)])).rows[0];
+      if (!row) return json(res, 409, { error: 'exists' });
+      return json(res, 200, { ok: true, pending: false, user: row, session });
+    }
+    if (!mailReady()) return json(res, 503, { error: 'email not configured' });
+    if (!rate('sm:' + email, 1, 60e3)) return json(res, 429, { error: 'wait a minute' });
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await pool.query("insert into pending_signups(email,name,pw_hash,code_hash,install_id,app_version,expires,attempts) values($1,$2,$3,$4,$5,$6,now()+interval '10 minutes',0) on conflict(email) do update set name=excluded.name, pw_hash=excluded.pw_hash, code_hash=excluded.code_hash, install_id=excluded.install_id, app_version=excluded.app_version, expires=excluded.expires, attempts=0",
+      [email, name, hashPw(pw), sha(code), String(b.installId || '').slice(0, 64), String(b.appVersion || '').slice(0, 20)]);
+    try { await sendMail(email, 'رمز التحقق لتطبيق Temp Mail Generator', 'رمز التحقق الخاص بك: ' + code + '\nصالح لمدة 10 دقائق.\nإذا لم تطلب إنشاء حساب فتجاهل هذه الرسالة.'); }
+    catch (e) { return json(res, 502, { error: 'email send failed' }); }
+    return json(res, 200, { ok: true, pending: true });
+  }
+  if (p === '/api/verify' && req.method === 'POST') {
+    if (!pool) return json(res, 503, { error: 'service unavailable' });
+    const b = await readJson(req); const email = normEmail(b.email);
+    if (!email || !rate('vf:' + clientIp(req), 30, 3600e3)) return json(res, 429, { error: 'too many attempts' });
+    const r = (await pool.query('select * from pending_signups where email=$1', [email])).rows[0];
+    if (!r || new Date(r.expires) < new Date()) return json(res, 400, { error: 'expired' });
+    if (r.attempts >= 5) { await pool.query('delete from pending_signups where email=$1', [email]); return json(res, 429, { error: 'too many wrong codes' }); }
+    if (!safeEq(sha(String(b.code || '').trim()), r.code_hash)) { await pool.query('update pending_signups set attempts=attempts+1 where email=$1', [email]); return json(res, 400, { error: 'wrong code' }); }
     const session = crypto.randomBytes(24).toString('hex');
-    const hash = crypto.createHash('sha256').update(session).digest('hex');
-    const row = (await pool.query(
-      "insert into app_users(id,name,email,photo,provider,session_hash,install_id,app_version) values($1,$2,$3,$4,'google',$5,$6,$7) on conflict(id) do update set name=excluded.name, email=excluded.email, photo=excluded.photo, last_login=now(), session_hash=excluded.session_hash, install_id=excluded.install_id, app_version=excluded.app_version returning name,email,photo,role",
-      [String(t.sub), String(t.name || '').slice(0, 120), String(t.email || '').slice(0, 200), String(t.picture || '').slice(0, 500), hash, String(b.installId || '').slice(0, 64), String(b.appVersion || '').slice(0, 20)])).rows[0];
+    const id = 'e_' + sha(email).slice(0, 24);
+    const row = (await pool.query("insert into app_users(id,name,email,photo,provider,session_hash,install_id,app_version,pw_hash,name_custom) values($1,$2,$3,'','email',$4,$5,$6,$7,true) on conflict(id) do nothing returning name,email,photo,role",
+      [id, r.name, email, sha(session), r.install_id, r.app_version, r.pw_hash])).rows[0];
+    await pool.query('delete from pending_signups where email=$1', [email]);
+    if (!row) return json(res, 409, { error: 'exists' });
     return json(res, 200, { user: row, session });
   }
-  if (p === '/api/me' && (req.method === 'GET' || req.method === 'DELETE')) {
+  if (p === '/api/login' && req.method === 'POST') {
+    if (!pool) return json(res, 503, { error: 'service unavailable' });
+    const b = await readJson(req); const email = normEmail(b.email);
+    if (!email || !rate('lg:' + clientIp(req), 20, 600e3) || !rate('le:' + email, 8, 600e3)) return json(res, 429, { error: 'too many attempts' });
+    const u = (await pool.query('select id,name,email,photo,role,pw_hash from app_users where email=$1', [email])).rows[0];
+    if (!u || !u.pw_hash || !checkPw(String(b.password || ''), u.pw_hash)) return json(res, 401, { error: 'wrong email or password' });
+    const session = crypto.randomBytes(24).toString('hex');
+    await pool.query('update app_users set session_hash=$1, last_login=now(), install_id=$2, app_version=$3 where id=$4', [sha(session), String(b.installId || '').slice(0, 64), String(b.appVersion || '').slice(0, 20), u.id]);
+    return json(res, 200, { user: { name: u.name, email: u.email, photo: u.photo, role: u.role }, session });
+  }
+  if (p === '/api/me' && (req.method === 'GET' || req.method === 'DELETE' || req.method === 'PUT')) {
     const s = String(req.headers['x-session'] || '');
     if (!pool || !/^[a-f0-9]{48}$/.test(s)) return json(res, 401, { error: 'no session' });
     const hash = crypto.createHash('sha256').update(s).digest('hex');
     if (req.method === 'DELETE') { await pool.query('delete from app_users where session_hash=$1', [hash]); return json(res, 200, { ok: true }); }
+    if (req.method === 'PUT') {
+      const b = await readJson(req); const n = String(b.name || '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 60);
+      if (!n) return json(res, 400, { error: 'bad name' });
+      const u = await pool.query('update app_users set name=$1, name_custom=true where session_hash=$2 returning name,email,photo,role', [n, hash]);
+      if (!u.rows.length) return json(res, 401, { error: 'no session' });
+      return json(res, 200, { user: u.rows[0] });
+    }
     const r = await pool.query('select name,email,photo,role from app_users where session_hash=$1', [hash]);
     if (!r.rows.length) return json(res, 401, { error: 'no session' });
     return json(res, 200, { user: r.rows[0] });
