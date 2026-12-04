@@ -130,7 +130,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, { versionCode: 4, versionName: '1.3', notes: '• قسم جديد: التحكم بالخادم. أزرار إيقاف الخادم وإعادة تشغيله وتحديثه وتشغيله مع تنبيه يظهر للمستخدمين في التطبيق.', apk: ['https://mtb-tempmail-hub.onrender.com/update/4-TempMailAdmin-1.3.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/4-TempMailAdmin-1.3.apk'] }, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, { versionCode: 5, versionName: '1.4', notes: '• التحكم بالخادم صار فعليا: إيقاف وتشغيل وإعادة تشغيل وتحديث الخادم الحقيقي عبر وسيط تحكم يعمل دائما.', apk: ['https://mtb-tempmail-hub.onrender.com/update/2-TempMailAdmin-1.4.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/2-TempMailAdmin-1.4.apk'] }, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
