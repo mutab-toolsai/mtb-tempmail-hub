@@ -1,1 +1,9 @@
-{"versionCode": 7, "versionName": "1.6", "notes": "• التحكم بالخادم الحقيقي: التطبيق يعرض تنبيها فوريا حين يوقف المطورون الخادم أو يحدثونه حتى لو كان متوقفا.\n• تلميح في صندوق الوارد: بعض الخدمات تحجب البريد المؤقت ولا ترسل الرمز، جرب نطاقا آخر.\n• تحسينات وإصلاحات.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/1-TempMailGenerator-1.6.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/1-TempMailGenerator-1.6.apk"]}
+{
+  "versionCode": 8,
+  "versionName": "1.7",
+  "notes": "• مهم: احذف التطبيق القديم قبل تثبيت هذا الإصدار، حسابك محفوظ في الخادم وسجل دخولك من جديد.\n• لوحة تحكم مخفية داخل التطبيق تظهر فقط لحسابات المشرفين والمطورين.\n• قائمة الطاقم في الإعدادات: عدد المستخدمين والمطورون المتصلون الآن مع زر رسالة خاصة لكل مطور.\n• قسم الرسائل في اللوحة: رسائلك الخاصة تصل هنا.\n• إصلاح التحقق التلقائي من التحديثات عند فتح التطبيق: النتيجة تذكر صوتيا الآن.",
+  "apk": [
+    "https://mtb-tempmail-hub.onrender.com/update/7-TempMailGenerator-1.7.apk",
+    "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/7-TempMailGenerator-1.7.apk"
+  ]
+}
