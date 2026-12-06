@@ -54,7 +54,8 @@ async function initDb() {
   await pool.query('create table if not exists installs(id text primary key, version int, version_name text, android text, first_seen timestamptz default now(), last_seen timestamptz default now(), pings int default 1)');
   await pool.query('create table if not exists app_users(id text primary key, name text, email text, photo text, provider text, created timestamptz default now(), last_login timestamptz default now())');
   await pool.query('create table if not exists pending_signups(email text primary key, name text, pw_hash text, code_hash text, install_id text, app_version text, expires timestamptz, attempts int default 0)');
-  for (const c of ["role text default 'user'", 'session_hash text', 'name_custom boolean default false', 'pw_hash text', 'install_id text', 'app_version text']) await pool.query('alter table app_users add column if not exists ' + c);
+  for (const c of ["role text default 'user'", 'session_hash text', 'name_custom boolean default false', 'pw_hash text', 'install_id text', 'app_version text', 'last_seen timestamptz']) await pool.query('alter table app_users add column if not exists ' + c);
+  await pool.query('create table if not exists messages(id bigserial primary key, from_id text, from_name text, to_id text, body text, created timestamptz default now(), read boolean default false)');
 }
 async function getKv(k) {
   if (!pool) return mem[k] !== undefined ? mem[k] : DEFAULTS[k];
@@ -99,6 +100,20 @@ function safeEq(a, b) {
   return crypto.timingSafeEqual(x, y);
 }
 
+// ---- app user sessions (panel, staff list, messages) ----
+const ONLINE_MS = 3 * 60e3;
+function cleanRole(r) { r = String(r || '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 30); return r; }
+async function getUser(req, touch) {
+  const s = String(req.headers['x-session'] || '');
+  if (!pool || !/^[a-f0-9]{48}$/.test(s)) return null;
+  const hash = sha(s);
+  const u = (await pool.query('select id,name,email,role from app_users where session_hash=$1', [hash])).rows[0];
+  if (u && touch) pool.query('update app_users set last_seen=now() where id=$1', [u.id]).catch(() => {});
+  return u || null;
+}
+const STAFF = "('developer','admin')";
+const isStaff = (u) => u && (u.role === 'developer' || u.role === 'admin');
+
 // ---- public config ----
 async function publicConfig() {
   const [config, anns, maint, upd, srv] = await Promise.all(KEYS.map(getKv));
@@ -130,7 +145,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, { versionCode: 5, versionName: '1.4', notes: '• التحكم بالخادم صار فعليا: إيقاف وتشغيل وإعادة تشغيل وتحديث الخادم الحقيقي عبر وسيط تحكم يعمل دائما.', apk: ['https://mtb-tempmail-hub.onrender.com/update/2-TempMailAdmin-1.4.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/2-TempMailAdmin-1.4.apk'] }, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, { versionCode: 6, versionName: '1.5', notes: '• الترقية بأي اسم رتبة تكتبه لأي مستخدم.\n• عرض معلومات الحساب وحذفه.\n• قسم الرسائل: رسائل المستخدمين الخاصة تصل هنا مع زر رد.', apk: ['https://mtb-tempmail-hub.onrender.com/update/5-TempMailAdmin-1.5.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/5-TempMailAdmin-1.5.apk'] }, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
@@ -150,6 +165,7 @@ async function handle(req, res) {
     if (pool) await pool.query(
       'insert into installs(id,version,version_name,android) values($1,$2,$3,$4) on conflict(id) do update set last_seen=now(), pings=installs.pings+1, version=excluded.version, version_name=excluded.version_name, android=excluded.android',
       [id, parseInt(b.version) || 0, String(b.versionName || '').slice(0, 20), String(b.android || '').slice(0, 20)]);
+    await getUser(req, true);
     return json(res, 200, { ok: true });
   }
 
@@ -224,6 +240,82 @@ async function handle(req, res) {
     return json(res, 200, { user: r.rows[0] });
   }
 
+  // staff list: who is on the team and who is online (any signed-in user can see)
+  if (p === '/api/staff' && req.method === 'GET') {
+    const me = await getUser(req, true);
+    if (!me) return json(res, 401, { error: 'no session' });
+    const users = (await pool.query('select count(*)::int c from app_users'))[0].c;
+    const online = (await pool.query("select count(*)::int c from app_users where last_seen > now() - interval '3 minutes'"))[0].c;
+    const staff = (await pool.query("select id,name,role,(last_seen > now() - interval '3 minutes') online from app_users where role in " + STAFF + ' order by name')).rows;
+    return json(res, 200, { users, online, staff });
+  }
+
+  // private messages between users and the team
+  if (p === '/api/messages' && req.method === 'POST') {
+    const me = await getUser(req, true);
+    if (!me) return json(res, 401, { error: 'no session' });
+    if (!rate('msg:' + me.id, 20, 3600e3)) return json(res, 429, { error: 'too many messages' });
+    const b = await readJson(req);
+    const to = String(b.to || '').slice(0, 64);
+    const body = String(b.body || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, 1000);
+    if (!body) return json(res, 400, { error: 'empty message' });
+    const t = (await pool.query('select id,role from app_users where id=$1', [to])).rows[0];
+    const meStaff = me.role === 'developer' || me.role === 'admin';
+    if (!t || (!meStaff && !(t.role === 'developer' || t.role === 'admin'))) return json(res, 404, { error: 'no recipient' });
+    await pool.query('insert into messages(from_id,from_name,to_id,body) values($1,$2,$3,$4)', [me.id, me.name || me.email, to, body]);
+    return json(res, 200, { ok: true });
+  }
+  if (p === '/api/messages' && req.method === 'GET') {
+    const me = await getUser(req, true);
+    if (!me) return json(res, 401, { error: 'no session' });
+    const rows = (await pool.query('select id,from_id,from_name,body,created,read from messages where to_id=$1 order by id desc limit 100', [me.id])).rows;
+    return json(res, 200, { messages: rows });
+  }
+  if (p === '/api/messages/read' && req.method === 'PUT') {
+    const me = await getUser(req, true);
+    if (!me) return json(res, 401, { error: 'no session' });
+    await pool.query('update messages set read=true where to_id=$1', [me.id]);
+    return json(res, 200, { ok: true });
+  }
+
+  // in-app control panel (developer rank: full, admin rank: messages only)
+  if (p === '/api/panel/overview' && req.method === 'GET') {
+    const me = await getUser(req, true);
+    if (!me || me.role !== 'developer') return json(res, 403, { error: 'developers only' });
+    const q = async (x) => (await pool.query(x)).rows[0].c;
+    return json(res, 200, {
+      installs: await q('select count(*)::int c from installs'),
+      users: await q('select count(*)::int c from app_users'),
+      online: await q("select count(*)::int c from app_users where last_seen > now() - interval '3 minutes'"),
+      active24h: await q("select count(*)::int c from installs where last_seen > now() - interval '24 hours'"),
+    });
+  }
+  if (p === '/api/panel/users' && req.method === 'GET') {
+    const me = await getUser(req, true);
+    if (!me || me.role !== 'developer') return json(res, 403, { error: 'developers only' });
+    const rows = (await pool.query("select id,name,email,role,created,last_login,app_version,(last_seen > now() - interval '3 minutes') online from app_users order by last_login desc nulls last limit 500")).rows;
+    return json(res, 200, { users: rows });
+  }
+  const pm = p.match(/^\/api\/panel\/users\/([A-Za-z0-9_-]+)\/role$/);
+  if (pm && req.method === 'PUT') {
+    const me = await getUser(req, true);
+    if (!me || me.role !== 'developer') return json(res, 403, { error: 'developers only' });
+    if (pm[1] === me.id) return json(res, 400, { error: 'cannot change own rank' });
+    const b = await readJson(req); const role = cleanRole(b.role);
+    if (!role) return json(res, 400, { error: 'bad rank' });
+    await pool.query('update app_users set role=$1 where id=$2', [role, pm[1]]);
+    return json(res, 200, { ok: true, role });
+  }
+  const pd = p.match(/^\/api\/panel\/users\/([A-Za-z0-9_-]+)$/);
+  if (pd && req.method === 'DELETE') {
+    const me = await getUser(req, true);
+    if (!me || me.role !== 'developer') return json(res, 403, { error: 'developers only' });
+    if (pd[1] === me.id) return json(res, 400, { error: 'cannot delete own account' });
+    await pool.query('delete from messages where from_id=$1 or to_id=$1', [pd[1]]);
+    await pool.query('delete from app_users where id=$1', [pd[1]]);
+    return json(res, 200, { ok: true });
+  }
+
   // admin
   if (p === '/admin' || p === '/admin/') return send(res, 200, ADMIN_HTML, 'text/html; charset=utf-8');
   if (p === '/admin/login' && req.method === 'POST') {
@@ -249,7 +341,23 @@ async function handle(req, res) {
       return json(res, 200, { users: (await pool.query('select id,name,email,photo,provider,role,install_id,app_version,created,last_login from app_users order by last_login desc limit 500')).rows });
     }
     const rm = p.match(/^\/admin\/api\/users\/([A-Za-z0-9_-]+)\/role$/);
-    if (rm && req.method === 'PUT') { const b = await readJson(req); const role = b.role === 'developer' ? 'developer' : 'user'; if (pool) await pool.query('update app_users set role=$1 where id=$2', [role, rm[1]]); return json(res, 200, { ok: true, role }); }
+    if (rm && req.method === 'PUT') { const b = await readJson(req); const role = cleanRole(b.role) || 'user'; if (pool) await pool.query('update app_users set role=$1 where id=$2', [role, rm[1]]); return json(res, 200, { ok: true, role }); }
+    if (p === '/admin/api/messages' && req.method === 'GET') {
+      if (!pool) return json(res, 200, { messages: [] });
+      const rows = (await pool.query("select m.id, m.from_id, m.from_name, m.body, m.created, m.read, u.email from_email, t.name to_name from messages m left join app_users u on u.id=m.from_id left join app_users t on t.id=m.to_id where m.from_id<>'admin' order by m.id desc limit 200")).rows;
+      return json(res, 200, { messages: rows });
+    }
+    if (p === '/admin/api/messages/reply' && req.method === 'POST') {
+      const b = await readJson(req);
+      const to = String(b.to || '').slice(0, 64);
+      const body = String(b.body || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, 1000);
+      if (!to || !body) return json(res, 400, { error: 'missing fields' });
+      const t = pool ? (await pool.query('select id from app_users where id=$1', [to])).rows[0] : null;
+      if (!t) return json(res, 404, { error: 'no recipient' });
+      await pool.query("insert into messages(from_id,from_name,to_id,body) values('admin','إدارة التطبيق',$1,$2)", [to, body]);
+      await pool.query('update messages set read=true where to_id in (select id from app_users where role in ' + STAFF + ") and from_id=$1", [to]);
+      return json(res, 200, { ok: true });
+    }
     const um = p.match(/^\/admin\/api\/users\/([A-Za-z0-9_-]+)$/);
     if (um && req.method === 'DELETE') { if (pool) await pool.query('delete from app_users where id=$1', [um[1]]); return json(res, 200, { ok: true }); }
     return json(res, 404, { error: 'not found' });
