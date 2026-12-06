@@ -114,12 +114,27 @@ async function getUser(req, touch) {
 const STAFF = "('developer','admin')";
 const isStaff = (u) => u && (u.role === 'developer' || u.role === 'admin');
 
+// ---- control relay (single source of truth for server state) ----
+const RELAY = 'https://gentle-bird-3fa3.tmgapp-k7q2x9.workers.dev';
+let relayCache = null;
+async function relayStatus(force) {
+  if (!force && relayCache && Date.now() - relayCache.t < 8000) return relayCache.v;
+  try {
+    const r = await fetch(RELAY + '/status');
+    if (r.ok) { const j = await r.json(); if (j && j.server && j.server.state) { relayCache = { t: Date.now(), v: j.server }; return j.server; } }
+  } catch (e) {}
+  return null;
+}
+
 // ---- public config ----
 async function publicConfig() {
   const [config, anns, maint, upd, srv] = await Promise.all(KEYS.map(getKv));
   const now = Date.now();
   const active = (anns || []).filter((a) => a.active !== false && (!a.expires || new Date(a.expires).getTime() > now));
-  return { ts: now, config: config || DEFAULTS.config, announcements: active, maintenance: maint || DEFAULTS.maintenance, update: upd, server: srv || DEFAULTS.server };
+  const rs = await relayStatus();
+  const srvMsg = (srv && srv.message) || '';
+  const server = rs ? { state: rs.state, message: srvMsg || rs.message || '', at: rs.at || now } : (srv || DEFAULTS.server);
+  return { ts: now, config: config || DEFAULTS.config, announcements: active, maintenance: maint || DEFAULTS.maintenance, update: upd, server };
 }
 
 async function stats() {
@@ -336,6 +351,27 @@ async function handle(req, res) {
       if (req.method === 'GET') return json(res, 200, { value: await getKv(m[1]) });
       if (req.method === 'PUT') { const b = await readJson(req); await setKv(m[1], b.value); return json(res, 200, { ok: true }); }
     }
+    if (p === '/admin/api/server') {
+      if (req.method === 'GET') return json(res, 200, { relay: await relayStatus(true), kv: await getKv('server') });
+      if (req.method === 'POST') {
+        const b = await readJson(req);
+        const map = { stopped: 'stop', running: 'start', restarting: 'restart', updating: 'update' };
+        const action = map[String(b.state || '')];
+        const msg = String(b.message || '').slice(0, 500);
+        let relayOk = false, rs = null;
+        if (action && ADMIN_PASSWORD) {
+          try {
+            const r = await fetch(RELAY + '/control', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: ADMIN_PASSWORD, action }) });
+            relayOk = r.ok;
+            const j = await r.json().catch(() => null);
+            rs = j && j.server;
+          } catch (e) {}
+        }
+        await setKv('server', { state: (rs && rs.state) || String(b.state || 'running'), message: msg, at: Date.now() });
+        relayCache = null;
+        return json(res, 200, { ok: true, relay: relayOk, server: rs });
+      }
+    }
     if (p === '/admin/api/users' && req.method === 'GET') {
       if (!pool) return json(res, 200, { users: [] });
       return json(res, 200, { users: (await pool.query('select id,name,email,photo,provider,role,install_id,app_version,created,last_login from app_users order by last_login desc limit 500')).rows });
@@ -415,7 +451,7 @@ $('#sv').onclick=save;$('#af').onclick=()=>{const k=$('#nf').value.trim();if(!/^
 $('#at2').onclick=()=>{const k=$('#nt').value.trim();if(!/^[a-z0-9_]{2,40}$/.test(k))return st('المفتاح: أحرف إنجليزية صغيرة وأرقام وشرطة سفلية');read();c.texts[k]='';save()};
 document.querySelectorAll('[data-df]').forEach(b=>b.onclick=()=>{read();delete c.features[b.dataset.df];save()});document.querySelectorAll('[data-dt]').forEach(b=>b.onclick=()=>{read();delete c.texts[b.dataset.dt];save()})},
 async mnt(){const m=(await api('/admin/api/kv/maintenance')).value||{on:false,message:''};$('#view').innerHTML='<section><h2>وضع الصيانة</h2><label><input type="checkbox" id="mo" '+(m.on?'checked':'')+'> تفعيل وضع الصيانة (يظهر للمستخدمين رسالة بدل التطبيق)</label><label for="mm">رسالة الصيانة</label><textarea id="mm">'+esc(m.message)+'</textarea><p><button class="p" id="ms">حفظ</button></p></section>';$('#ms').onclick=async()=>{await api('/admin/api/kv/maintenance',{method:'PUT',body:JSON.stringify({value:{on:$('#mo').checked,message:$('#mm').value}})});st('تم الحفظ')}},
-async srv(){const m=(await api('/admin/api/kv/server')).value||{state:'running',message:''};const N={running:'يعمل',stopped:'متوقف',restarting:'إعادة تشغيل',updating:'قيد التحديث'};$('#view').innerHTML='<section><h2>التحكم بالخادم</h2><p>الحالة الحالية: <strong>'+(N[m.state]||m.state)+'</strong></p><p>عند الإيقاف أو إعادة التشغيل أو التحديث يظهر في التطبيق تنبيه بأن الخادم تحت إجراء من المطورين ويطلب الانتظار. هذه الأزرار تضبط حالة وإشعار التطبيق فقط ولا توقف الجهاز الفعلي.</p><label for="sm">رسالة اختيارية للمستخدمين</label><textarea id="sm">'+esc(m.message)+'</textarea><p><button class="p" data-s="stopped">إيقاف الخادم</button> <button class="p" data-s="restarting">إعادة تشغيل الخادم</button> <button class="p" data-s="updating">تحديث الخادم</button> <button class="p" data-s="running">تشغيل الخادم</button></p></section>';document.querySelectorAll('#view [data-s]').forEach(b=>b.onclick=async()=>{await api('/admin/api/kv/server',{method:'PUT',body:JSON.stringify({value:{state:b.dataset.s,message:$('#sm').value,at:Date.now()}})});st('تم تغيير حالة الخادم');open('srv')})},
+async srv(){const d=await api('/admin/api/server');const m=d.relay||d.kv||{state:'unknown',message:''};const N={running:'يعمل',stopped:'متوقف',restarting:'إعادة تشغيل',updating:'قيد التحديث',unknown:'غير معروف'};$('#view').innerHTML='<section><h2>التحكم بالخادم</h2><p>الحالة الحالية: <strong>'+(N[m.state]||m.state)+'</strong></p><p>هذه الأزرار تنفذ الأمر فعليا على الخادم عبر وسيط التحكم وتزامن التنبيه الذي يراه المستخدمون: الإيقاف يظهر متوقف، النشر يظهر قيد التحديث، والتشغيل يخفي التنبيه.</p><label for="sm">رسالة اختيارية للمستخدمين</label><textarea id="sm">'+esc((d.kv&&d.kv.message)||'')+'</textarea><p><button class="p" data-s="stopped">إيقاف الخادم</button> <button class="p" data-s="restarting">إعادة تشغيل الخادم</button> <button class="p" data-s="updating">تحديث الخادم</button> <button class="p" data-s="running">تشغيل الخادم</button></p></section>';document.querySelectorAll('#view [data-s]').forEach(b=>b.onclick=async()=>{const r=await api('/admin/api/server',{method:'POST',body:JSON.stringify({state:b.dataset.s,message:$('#sm').value})});st(r.relay?'تم تنفيذ الأمر على الخادم فعليا':'تم حفظ التنبيه فقط، تعذر الوصول لوسيط التحكم');open('srv')})},
 async upd(){const u=(await api('/admin/api/kv/update')).value||{versionCode:0,versionName:'',notes:'',apk:[],minVersion:0};$('#view').innerHTML='<section><h2>إدارة التحديثات</h2><p>ارفع ملف APK في مستودع GitHub ثم ضع الرابط هنا. التحديث يصل للتطبيق من زر التحقق من التحديثات.</p><label for="uc">رقم الإصدار (versionCode)</label><input type="number" id="uc" value="'+(u.versionCode||0)+'"><label for="un">اسم الإصدار</label><input type="text" id="un" value="'+esc(u.versionName)+'"><label for="uo">ملاحظات التحديث</label><textarea id="uo">'+esc(u.notes)+'</textarea><label for="ua">روابط APK (رابط في كل سطر)</label><textarea id="ua">'+esc((u.apk||[]).join('\\n'))+'</textarea><label for="um">أدنى إصدار مسموح (إجباري: أي إصدار أقل منه يجبر على التحديث، صفر لإيقافه)</label><input type="number" id="um" value="'+(u.minVersion||0)+'"><p><button class="p" id="us">نشر التحديث</button></p></section>';
 $('#us').onclick=async()=>{const apk=$('#ua').value.split('\\n').map(s=>s.trim()).filter(Boolean);if(!apk.length)return st('أضف رابط APK واحد على الأقل');await api('/admin/api/kv/update',{method:'PUT',body:JSON.stringify({value:{versionCode:+$('#uc').value,versionName:$('#un').value,notes:$('#uo').value,apk:apk,minVersion:+$('#um').value||0}})});st('تم نشر التحديث')}},
 async usr(){const l=(await api('/admin/api/users')).users;const NL=String.fromCharCode(10);$('#view').innerHTML='<section><h2>حسابات المستخدمين</h2><p>اختر حسابا لفتح خياراته. تظهر بيانات الملف الشخصي فقط ولا يوجد أي وصول للبريد.</p>'+(l.length?l.map((u,i)=>'<p><button data-i="'+i+'">'+esc(u.name||'بدون اسم')+' - '+esc(u.email)+' - '+(u.role==='developer'?'مطور':'مستخدم')+'</button></p>').join(''):'<p>لا يوجد مستخدمون مسجلون بعد</p>')+'</section><section id="ud" tabindex="-1"></section>';
