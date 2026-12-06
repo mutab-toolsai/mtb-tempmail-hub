@@ -145,7 +145,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, { versionCode: 6, versionName: '1.5', notes: '• الترقية بأي اسم رتبة تكتبه لأي مستخدم.\n• عرض معلومات الحساب وحذفه.\n• قسم الرسائل: رسائل المستخدمين الخاصة تصل هنا مع زر رد.', apk: ['https://mtb-tempmail-hub.onrender.com/update/5-TempMailAdmin-1.5.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/5-TempMailAdmin-1.5.apk'] }, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, { versionCode: 6, versionName: '1.5', notes: '• الترقية بأي اسم رتبة تكتبه لأي مستخدم.\n• عرض معلومات الحساب وحذفه.\n• قسم الرسائل: رسائل المستخدمين الخاصة تصل هنا مع زر رد.', apk: ['https://mtb-tempmail-hub.onrender.com/update/8-TempMailAdmin-1.5.apk', 'https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/8-TempMailAdmin-1.5.apk'] }, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
