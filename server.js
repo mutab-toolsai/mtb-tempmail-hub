@@ -51,6 +51,7 @@ const mem = {}; // fallback when no database
 async function initDb() {
   if (!pool) return;
   await pool.query('create table if not exists kv(key text primary key, value jsonb not null)');
+  await pool.query("create table if not exists custom_sections(id text primary key, title text not null, description text not null default '', hidden boolean not null default false, state text not null default 'open' check (state in ('open','maintenance','development')), pin_hash text, updated_at timestamptz not null default now())");
   await pool.query('create table if not exists installs(id text primary key, version int, version_name text, android text, first_seen timestamptz default now(), last_seen timestamptz default now(), pings int default 1)');
   await pool.query('create table if not exists app_users(id text primary key, name text, email text, photo text, provider text, created timestamptz default now(), last_login timestamptz default now())');
   await pool.query('create table if not exists pending_signups(email text primary key, name text, pw_hash text, code_hash text, install_id text, app_version text, expires timestamptz, attempts int default 0)');
@@ -149,6 +150,79 @@ async function stats() {
   return { total: t, active24h: a1, active7d: a7, byVersion: byV, byAndroid: byA, users };
 }
 
+const sectionId = /^[a-f0-9]{24}$/;
+const sectionPin = /^[0-9]{6,16}$/;
+const sectionFields = 'id,title,description,hidden,state,pin_hash';
+function sectionMeta(s) { return { id:s.id,title:s.title,state:s.state,locked:s.pin_hash !== null }; }
+function adminSection(s) { return { ...sectionMeta(s),description:s.description,hidden:s.hidden }; }
+function readSection(b) {
+  if (!b || typeof b.title !== 'string' || typeof b.description !== 'string' || typeof b.hidden !== 'boolean' || !['open','maintenance','development'].includes(b.state)) return null;
+  const title=b.title.trim(), desc=b.description.trim();
+  if (!title || title.length>80 || desc.length>2000 || /[\u0000-\u001f]/.test(title) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(desc)) return null;
+  if (b.pin !== undefined && (typeof b.pin !== 'string' || !sectionPin.test(b.pin))) return null;
+  if (b.clearPin !== undefined && typeof b.clearPin !== 'boolean') return null;
+  if (b.pin !== undefined && b.clearPin) return null;
+  return { title,desc,hidden:b.hidden,state:b.state,pin:b.pin,clearPin:b.clearPin === true };
+}
+async function sectionById(id, visible) {
+  return (await pool.query('select '+sectionFields+' from custom_sections where id=$1'+(visible?' and hidden=false':''), [id])).rows[0];
+}
+async function memberSections(req, res, p) {
+  if (!pool) return json(res,503,{error:'service unavailable'});
+  const u=await getUser(req,false);
+  if (!u) return json(res,401,{error:'no session'});
+  if (p==='/api/sections' && req.method==='GET') {
+    const r=await pool.query('select id,title,state,(pin_hash is not null) locked from custom_sections where hidden=false order by title,id limit 100');
+    return json(res,200,{sections:r.rows});
+  }
+  const m=p.match(/^\/api\/sections\/([a-f0-9]{24})(\/unlock)?$/);
+  if (!m || (m[2] ? req.method!=='POST' : req.method!=='GET')) return json(res,404,{error:'not found'});
+  let supplied=null;
+  if (m[2]) {
+    if (!rate('section-user:'+u.id,10,900e3) || !rate('section-net:'+clientIp(req),30,900e3)) return json(res,429,{error:'try again later'});
+    supplied=await readJson(req);
+  }
+  const s=await sectionById(m[1],true);
+  if (!s) return json(res,404,{error:'not found'});
+  const meta=sectionMeta(s);
+  if (s.state!=='open') return json(res,200,meta);
+  if (!meta.locked) return json(res,200,{...meta,description:s.description});
+  if (!m[2]) return json(res,200,meta);
+  if (!supplied || typeof supplied.pin!=='string' || !sectionPin.test(supplied.pin) || !checkPw(supplied.pin,s.pin_hash)) return json(res,403,{error:'denied'});
+  return json(res,200,{...meta,description:s.description});
+}
+async function manageSections(req, res, p) {
+  if (!pool) return json(res,503,{error:'service unavailable'});
+  if (p==='/admin/api/sections') {
+    if (req.method==='GET') {
+      const r=await pool.query('select '+sectionFields+' from custom_sections order by title,id limit 100');
+      return json(res,200,{sections:r.rows.map(adminSection)});
+    }
+    if (req.method==='POST') {
+      const v=readSection(await readJson(req));
+      if (!v) return json(res,400,{error:'invalid section'});
+      const id=crypto.randomBytes(12).toString('hex');
+      const r=await pool.query('insert into custom_sections(id,title,description,hidden,state,pin_hash) select $1,$2,$3,$4,$5,$6 where (select count(*) from custom_sections)<100 returning '+sectionFields,[id,v.title,v.desc,v.hidden,v.state,v.pin===undefined?null:hashPw(v.pin)]);
+      if (!r.rows.length) return json(res,409,{error:'section limit'});
+      return json(res,201,adminSection(r.rows[0]));
+    }
+  }
+  const id=p.slice('/admin/api/sections/'.length);
+  if (!sectionId.test(id)) return json(res,404,{error:'not found'});
+  if (req.method==='PUT') {
+    const v=readSection(await readJson(req));
+    if (!v) return json(res,400,{error:'invalid section'});
+    const replace=v.clearPin || v.pin!==undefined;
+    const r=await pool.query('update custom_sections set title=$2,description=$3,hidden=$4,state=$5,pin_hash=case when $6 then $7 else pin_hash end,updated_at=now() where id=$1 returning '+sectionFields,[id,v.title,v.desc,v.hidden,v.state,replace,v.pin===undefined?null:hashPw(v.pin)]);
+    return r.rows.length?json(res,200,adminSection(r.rows[0])):json(res,404,{error:'not found'});
+  }
+  if (req.method==='DELETE') {
+    const r=await pool.query('delete from custom_sections where id=$1',[id]);
+    return r.rowCount?json(res,200,{ok:true}):json(res,404,{error:'not found'});
+  }
+  return json(res,404,{error:'not found'});
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
@@ -172,6 +246,7 @@ async function handle(req, res) {
   }
 
   // public app API
+  if (p === '/api/sections' || p.startsWith('/api/sections/')) return memberSections(req,res,p);
   if (p === '/api/config' && req.method === 'GET') return json(res, 200, await publicConfig(), { 'Cache-Control': 'no-cache' });
   if (p === '/api/ping' && req.method === 'POST') {
     const b = await readJson(req);
@@ -335,6 +410,7 @@ async function handle(req, res) {
   }
   if (p.startsWith('/admin/api/')) {
     if (!authed(req)) return json(res, 401, { error: 'غير مسجل الدخول' });
+    if (p === '/admin/api/sections' || p.startsWith('/admin/api/sections/')) return manageSections(req,res,p);
     if (p === '/admin/api/logout') return json(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; HttpOnly; Secure; Path=/; Max-Age=0' });
     if (p === '/admin/api/stats') return json(res, 200, await stats());
     if (p === '/admin/api/db') return json(res, 200, { database: !!pool });
