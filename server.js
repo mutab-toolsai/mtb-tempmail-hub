@@ -135,7 +135,9 @@ async function publicConfig() {
   const rs = await relayStatus();
   const srvMsg = (srv && srv.message) || '';
   const server = rs ? { state: rs.state, message: srvMsg || rs.message || '', at: rs.at || now } : (srv || DEFAULTS.server);
-  return { ts: now, config: config || DEFAULTS.config, announcements: active, maintenance: maint || DEFAULTS.maintenance, update: upd, server };
+  const out = { ts: now, config: config || DEFAULTS.config, announcements: active, maintenance: maint || DEFAULTS.maintenance, update: upd, server };
+  try { const op = await getKv('operation'); if (op && Number(op.targetAt) > now - 120000) out.operation = op; } catch (e) {}
+  return out;
 }
 
 async function stats() {
@@ -234,7 +236,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, {"versionCode": 9, "versionName": "1.8", "notes": "• إدارة الأقسام المخصصة: الإنشاء والتعديل والحذف والوصف والرقم السري والإخفاء.\n• حالات القسم: مفتوح أو صيانة أو قيد التطوير.\n• ترتيب عناصر القسم أعلى أو أسفل، وحتى 300 عنصر لكل قسم مع 15 إجراء مدعوما.\n• إدارة التحديثات: نشر الإصدار وتحديد الأدنى المسموح.\n• تحميل تحديثات أكثر أمانا مع التحقق من الملف والحجم وتجربة رابط بديل.\n• إصلاحات وتحسينات عامة.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/12-TempMailAdmin-1.8.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/12-TempMailAdmin-1.8.apk"]}, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, {"versionCode": 10, "versionName": "1.9", "notes": "• كل أمر على الخادم يسأل أولا: هل تريد عد تنازلي؟ ثم قائمة مدد من 10 ثوان إلى 5 دقائق أو رقم مخصص.\n• يسمع المستخدمون التنبيه الصوتي مع الوقت المتبقي قبل تنفيذ الأمر.\n• إصلاحات وتحسينات عامة.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/14-TempMailAdmin-1.9.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/14-TempMailAdmin-1.9.apk"]}, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
@@ -426,6 +428,19 @@ async function handle(req, res) {
         const map = { stopped: 'stop', running: 'start', restarting: 'restart', updating: 'update' };
         const action = map[String(b.state || '')];
         const msg = String(b.message || '').slice(0, 500);
+        const delay = Math.max(0, Math.min(300, Number(b.delaySeconds) || 0));
+        const interval = Math.max(5, Math.min(60, Number(b.intervalSec) || 10));
+        const runRelay = async () => {
+          if (!action || !ADMIN_PASSWORD) return null;
+          try { const r = await fetch(RELAY + '/control', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: ADMIN_PASSWORD, action }) }); relayCache = null; return r; } catch (e) { return null; }
+        };
+        if (action && delay > 0) {
+          const labels = { stop: 'إيقاف الخادم', start: 'تشغيل الخادم', restart: 'إعادة تشغيل الخادم', update: 'تحديث الخادم' };
+          const targetAt = Date.now() + delay * 1000;
+          await setKv('operation', { id: 'op' + Date.now(), action, label: labels[action], targetAt, intervalSec: interval, message: msg });
+          setTimeout(() => { runRelay(); }, delay * 1000);
+          return json(res, 200, { ok: true, scheduled: true, targetAt, intervalSec: interval });
+        }
         let relayOk = false, rs = null;
         if (action && ADMIN_PASSWORD) {
           try {
@@ -519,7 +534,7 @@ $('#sv').onclick=save;$('#af').onclick=()=>{const k=$('#nf').value.trim();if(!/^
 $('#at2').onclick=()=>{const k=$('#nt').value.trim();if(!/^[a-z0-9_]{2,40}$/.test(k))return st('المفتاح: أحرف إنجليزية صغيرة وأرقام وشرطة سفلية');read();c.texts[k]='';save()};
 document.querySelectorAll('[data-df]').forEach(b=>b.onclick=()=>{read();delete c.features[b.dataset.df];save()});document.querySelectorAll('[data-dt]').forEach(b=>b.onclick=()=>{read();delete c.texts[b.dataset.dt];save()})},
 async mnt(){const m=(await api('/admin/api/kv/maintenance')).value||{on:false,message:''};$('#view').innerHTML='<section><h2>وضع الصيانة</h2><label><input type="checkbox" id="mo" '+(m.on?'checked':'')+'> تفعيل وضع الصيانة (يظهر للمستخدمين رسالة بدل التطبيق)</label><label for="mm">رسالة الصيانة</label><textarea id="mm">'+esc(m.message)+'</textarea><p><button class="p" id="ms">حفظ</button></p></section>';$('#ms').onclick=async()=>{await api('/admin/api/kv/maintenance',{method:'PUT',body:JSON.stringify({value:{on:$('#mo').checked,message:$('#mm').value}})});st('تم الحفظ')}},
-async srv(){const d=await api('/admin/api/server');const m=d.relay||d.kv||{state:'unknown',message:''};const N={running:'يعمل',stopped:'متوقف',restarting:'إعادة تشغيل',updating:'قيد التحديث',unknown:'غير معروف'};$('#view').innerHTML='<section><h2>التحكم بالخادم</h2><p>الحالة الحالية: <strong>'+(N[m.state]||m.state)+'</strong></p><p>هذه الأزرار تنفذ الأمر فعليا على الخادم عبر وسيط التحكم وتزامن التنبيه الذي يراه المستخدمون: الإيقاف يظهر متوقف، النشر يظهر قيد التحديث، والتشغيل يخفي التنبيه.</p><label for="sm">رسالة اختيارية للمستخدمين</label><textarea id="sm">'+esc((d.kv&&d.kv.message)||'')+'</textarea><p><button class="p" data-s="stopped">إيقاف الخادم</button> <button class="p" data-s="restarting">إعادة تشغيل الخادم</button> <button class="p" data-s="updating">تحديث الخادم</button> <button class="p" data-s="running">تشغيل الخادم</button></p></section>';document.querySelectorAll('#view [data-s]').forEach(b=>b.onclick=async()=>{const r=await api('/admin/api/server',{method:'POST',body:JSON.stringify({state:b.dataset.s,message:$('#sm').value})});st(r.relay?'تم تنفيذ الأمر على الخادم فعليا':'تم حفظ التنبيه فقط، تعذر الوصول لوسيط التحكم');open('srv')})},
+async srv(){const d=await api('/admin/api/server');const m=d.relay||d.kv||{state:'unknown',message:''};const N={running:'يعمل',stopped:'متوقف',restarting:'إعادة تشغيل',updating:'قيد التحديث',unknown:'غير معروف'};$('#view').innerHTML='<section><h2>التحكم بالخادم</h2><p>الحالة الحالية: <strong>'+(N[m.state]||m.state)+'</strong></p><p>هذه الأزرار تنفذ الأمر فعليا على الخادم عبر وسيط التحكم وتزامن التنبيه الذي يراه المستخدمون: الإيقاف يظهر متوقف، النشر يظهر قيد التحديث، والتشغيل يخفي التنبيه.</p><label for="sm">رسالة اختيارية للمستخدمين</label><textarea id="sm">'+esc((d.kv&&d.kv.message)||'')+'</textarea><label for="sd">مهلة قبل التنفيذ بالثواني (صفر = فوري، حتى 300)</label><input type="number" id="sd" min="0" max="300" value="30"><label for="si">كل كم ثانية يتكرر التنبيه الصوتي (5 إلى 60)</label><input type="number" id="si" min="5" max="60" value="10"><p><button class="p" data-s="stopped">إيقاف الخادم</button> <button class="p" data-s="restarting">إعادة تشغيل الخادم</button> <button class="p" data-s="updating">تحديث الخادم</button> <button class="p" data-s="running">تشغيل الخادم</button></p></section>';document.querySelectorAll('#view [data-s]').forEach(b=>b.onclick=async()=>{const r=await api('/admin/api/server',{method:'POST',body:JSON.stringify({state:b.dataset.s,message:$('#sm').value,delaySeconds:+$('#sd').value||0,intervalSec:+$('#si').value||10})});st(r.scheduled?'تمت جدولة الأمر بعد '+$('#sd').value+' ثانية مع عد تنازلي':'تم حفظ التنبيه فقط، تعذر الوصول لوسيط التحكم');open('srv')})},
 async upd(){const u=(await api('/admin/api/kv/update')).value||{versionCode:0,versionName:'',notes:'',apk:[],minVersion:0};$('#view').innerHTML='<section><h2>إدارة التحديثات</h2><p>ارفع ملف APK في مستودع GitHub ثم ضع الرابط هنا. التحديث يصل للتطبيق من زر التحقق من التحديثات.</p><label for="uc">رقم الإصدار (versionCode)</label><input type="number" id="uc" value="'+(u.versionCode||0)+'"><label for="un">اسم الإصدار</label><input type="text" id="un" value="'+esc(u.versionName)+'"><label for="uo">ملاحظات التحديث</label><textarea id="uo">'+esc(u.notes)+'</textarea><label for="ua">روابط APK (رابط في كل سطر)</label><textarea id="ua">'+esc((u.apk||[]).join('\\n'))+'</textarea><label for="um">أدنى إصدار مسموح (إجباري: أي إصدار أقل منه يجبر على التحديث، صفر لإيقافه)</label><input type="number" id="um" value="'+(u.minVersion||0)+'"><p><button class="p" id="us">نشر التحديث</button></p></section>';
 $('#us').onclick=async()=>{const apk=$('#ua').value.split('\\n').map(s=>s.trim()).filter(Boolean);if(!apk.length)return st('أضف رابط APK واحد على الأقل');await api('/admin/api/kv/update',{method:'PUT',body:JSON.stringify({value:{versionCode:+$('#uc').value,versionName:$('#un').value,notes:$('#uo').value,apk:apk,minVersion:+$('#um').value||0}})});st('تم نشر التحديث')}},
 async usr(){const l=(await api('/admin/api/users')).users;const NL=String.fromCharCode(10);$('#view').innerHTML='<section><h2>حسابات المستخدمين</h2><p>اختر حسابا لفتح خياراته. تظهر بيانات الملف الشخصي فقط ولا يوجد أي وصول للبريد.</p>'+(l.length?l.map((u,i)=>'<p><button data-i="'+i+'">'+esc(u.name||'بدون اسم')+' - '+esc(u.email)+' - '+(u.role==='developer'?'مطور':'مستخدم')+'</button></p>').join(''):'<p>لا يوجد مستخدمون مسجلون بعد</p>')+'</section><section id="ud" tabindex="-1"></section>';

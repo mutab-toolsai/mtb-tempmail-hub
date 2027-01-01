@@ -1,11 +1,11 @@
 {
-  "versionCode": 11,
-  "versionName": "1.9",
-  "notes": "• أقسام مخصصة يضيفها المشرفون وتظهر داخل التطبيق، مع بحث داخل القسم بعد إدخال الرقم السري.\n• إمكانية إظهار الأقسام المخصصة في تبويب مستقل أسفل الشاشة أو إبقائها داخل الإعدادات.\n• إشعار من الإدارة يظهر عند فتح التطبيق مع زر إغلاق واحد.\n• طلب اختياري عند أول استخدام للسماح بالعمل في الخلفية، مع فتح إعدادات تحسين البطارية.\n• تحميل تحديثات أكثر أمانا: التحقق من الملف والحجم وتجربة رابط بديل عند فشل الرابط الأول.\n• إصلاحات وتحسينات عامة.",
+  "versionCode": 12,
+  "versionName": "1.10",
+  "notes": "• عند تنفيذ أمر على الخادم تستطيع الإدارة تحديد عد تنازلي من 10 ثوان إلى 5 دقائق أو مدة مخصصة.\n• يسمع المستخدمون تنبيها صوتيا مع الوقت المتبقي كل عشر ثوان قبل إعادة التشغيل أو التشغيل أو الإيقاف أو التحديث.\n• عند فتح التطبيق يظهر طلب أندرويد لاستثناء التطبيق من تحسين البطارية بضغطة واحدة بدل البحث في الإعدادات.\n• إصلاحات وتحسينات عامة.",
   "apk": [
-    "https://mtb-tempmail-hub.onrender.com/update/11-TempMailGenerator-1.9.apk",
-    "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/11-TempMailGenerator-1.9.apk"
+    "https://mtb-tempmail-hub.onrender.com/update/13-TempMailGenerator-1.10.apk",
+    "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/13-TempMailGenerator-1.10.apk"
   ],
   "minVersion": 11,
-  "force": true
+  "force": false
 }
