@@ -234,7 +234,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, {"versionCode": 8, "versionName": "1.7", "notes": "إدارة الأقسام: الإنشاء والتعديل والحذف والوصف والرقم السري والإخفاء والصيانة وقيد التطوير.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/10-TempMailAdmin-1.7.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/10-TempMailAdmin-1.7.apk"]}, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, {"versionCode": 9, "versionName": "1.8", "notes": "• إدارة الأقسام المخصصة: الإنشاء والتعديل والحذف والوصف والرقم السري والإخفاء.\n• حالات القسم: مفتوح أو صيانة أو قيد التطوير.\n• ترتيب عناصر القسم أعلى أو أسفل، وحتى 300 عنصر لكل قسم مع 15 إجراء مدعوما.\n• إدارة التحديثات: نشر الإصدار وتحديد الأدنى المسموح.\n• تحميل تحديثات أكثر أمانا مع التحقق من الملف والحجم وتجربة رابط بديل.\n• إصلاحات وتحسينات عامة.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/12-TempMailAdmin-1.8.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/12-TempMailAdmin-1.8.apk"]}, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);

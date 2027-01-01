@@ -1,11 +1,11 @@
 {
-  "versionCode": 10,
-  "versionName": "1.8",
-  "notes": "إصلاحات للأخطاء وتحسينات للأداء",
+  "versionCode": 11,
+  "versionName": "1.9",
+  "notes": "• أقسام مخصصة يضيفها المشرفون وتظهر داخل التطبيق، مع بحث داخل القسم بعد إدخال الرقم السري.\n• إمكانية إظهار الأقسام المخصصة في تبويب مستقل أسفل الشاشة أو إبقائها داخل الإعدادات.\n• إشعار من الإدارة يظهر عند فتح التطبيق مع زر إغلاق واحد.\n• طلب اختياري عند أول استخدام للسماح بالعمل في الخلفية، مع فتح إعدادات تحسين البطارية.\n• تحميل تحديثات أكثر أمانا: التحقق من الملف والحجم وتجربة رابط بديل عند فشل الرابط الأول.\n• إصلاحات وتحسينات عامة.",
   "apk": [
-    "https://mtb-tempmail-hub.onrender.com/update/9-TempMailGenerator-1.8.apk",
-    "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/9-TempMailGenerator-1.8.apk"
+    "https://mtb-tempmail-hub.onrender.com/update/11-TempMailGenerator-1.9.apk",
+    "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/11-TempMailGenerator-1.9.apk"
   ],
-  "minVersion": 10,
-  "force": false
+  "minVersion": 11,
+  "force": true
 }
