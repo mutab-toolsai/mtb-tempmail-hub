@@ -236,7 +236,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, {"versionCode": 11, "versionName": "1.10", "notes": "• كل أمر على الخادم يسأل أولا: هل تريد عد تنازلي؟ ثم مدة من 10 ثوان إلى 5 دقائق أو رقم مخصص، ثم كل كم ثانية يتكرر التنبيه.\n• مؤثر التنفيذ يسمع عند نهاية العد التنازلي أو مباشرة بعد تنفيذ الأمر الفوري.\n• إصلاحات وتحسينات عامة.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/16-TempMailAdmin-1.10.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/16-TempMailAdmin-1.10.apk"]}, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, {"versionCode": 12, "versionName": "1.11", "notes": "• عند تنفيذ أمر على الخادم تختار مدة العد التنازلي وتكتب السبب، ولا يوجد اختيار للتكرار.\n• يسمع المستخدمون الوقت المتبقي مع السبب، ثم مؤثر التنفيذ عند نهاية المدة أو فورا عند التنفيذ الفوري.\n• إصلاحات وتحسينات عامة.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/18-TempMailAdmin-1.11.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/18-TempMailAdmin-1.11.apk"]}, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
@@ -437,13 +437,13 @@ async function handle(req, res) {
         if (action && delay > 0) {
           const labels = { stop: 'إيقاف الخادم', start: 'تشغيل الخادم', restart: 'إعادة تشغيل الخادم', update: 'تحديث الخادم' };
           const targetAt = Date.now() + delay * 1000;
-          await setKv('operation', { id: 'op' + Date.now(), action, label: labels[action], targetAt, intervalSec: interval, message: msg });
+          await setKv('operation', { id: 'op' + Date.now(), action, label: labels[action], targetAt, intervalSec: interval, message: msg, reason: String(b.reason || '').slice(0, 140) });
           setTimeout(() => { runRelay(); }, delay * 1000);
           return json(res, 200, { ok: true, scheduled: true, targetAt, intervalSec: interval });
         }
         if (action) {
           const labels0 = { stop: 'إيقاف الخادم', start: 'تشغيل الخادم', restart: 'إعادة تشغيل الخادم', update: 'تحديث الخادم' };
-          await setKv('operation', { id: 'op' + Date.now(), action, label: labels0[action], targetAt: Date.now(), intervalSec: interval, message: msg, immediate: true });
+          await setKv('operation', { id: 'op' + Date.now(), action, label: labels0[action], targetAt: Date.now(), intervalSec: interval, message: msg, immediate: true, reason: String(b.reason || '').slice(0, 140) });
         }
         let relayOk = false, rs = null;
         if (action && ADMIN_PASSWORD) {
