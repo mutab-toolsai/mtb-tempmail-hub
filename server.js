@@ -236,7 +236,7 @@ async function handle(req, res) {
     if (u) return json(res, 200, u);
   }
   if (p === '/update/admin-version.json') {
-    return json(res, 200, {"versionCode": 12, "versionName": "1.11", "notes": "• عند تنفيذ أمر على الخادم تختار مدة العد التنازلي وتكتب السبب، ولا يوجد اختيار للتكرار.\n• يسمع المستخدمون الوقت المتبقي مع السبب، ثم مؤثر التنفيذ عند نهاية المدة أو فورا عند التنفيذ الفوري.\n• إصلاحات وتحسينات عامة.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/18-TempMailAdmin-1.11.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/18-TempMailAdmin-1.11.apk"]}, { 'Cache-Control': 'no-cache' });
+    return json(res, 200, {"versionCode": 13, "versionName": "1.12", "notes": "• إصلاح خطأ \"الخادم غير مستيقظ\": أوامر الخادم تنفذ عبر الوسيط مباشرة عند تعذر الوصول إلى اللوحة، فتعمل حتى والخادم متوقف.\n• عند تعذر الاتصال باللوحة ينفذ الأمر بعد المهلة المحددة مباشرة عبر الوسيط.\n• إصلاحات وتحسينات عامة.", "apk": ["https://mtb-tempmail-hub.onrender.com/update/19-TempMailAdmin-1.12.apk", "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/19-TempMailAdmin-1.12.apk"]}, { 'Cache-Control': 'no-cache' });
   }
   if (p.startsWith('/update/')) {
     const name = path.basename(p);
