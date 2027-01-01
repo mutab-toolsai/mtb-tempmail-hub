@@ -1,10 +1,10 @@
 {
-  "versionCode": 12,
-  "versionName": "1.10",
-  "notes": "• عند تنفيذ أمر على الخادم تستطيع الإدارة تحديد عد تنازلي من 10 ثوان إلى 5 دقائق أو مدة مخصصة.\n• يسمع المستخدمون تنبيها صوتيا مع الوقت المتبقي كل عشر ثوان قبل إعادة التشغيل أو التشغيل أو الإيقاف أو التحديث.\n• عند فتح التطبيق يظهر طلب أندرويد لاستثناء التطبيق من تحسين البطارية بضغطة واحدة بدل البحث في الإعدادات.\n• إصلاحات وتحسينات عامة.",
+  "versionCode": 13,
+  "versionName": "1.11",
+  "notes": "• عند تنفيذ أمر على الخادم تختار الإدارة عد تنازلي من 10 ثوان إلى 5 دقائق أو مدة مخصصة، وتحدد كل كم ثانية يتكرر التنبيه.\n• يسمع المستخدمون تنبيها صوتيا مع الوقت المتبقي قبل إعادة التشغيل أو التشغيل أو الإيقاف أو التحديث.\n• مؤثر صوتي عند تنفيذ الأمر فعليا، بعد انتهاء العد التنازلي أو مباشرة عند التنفيذ الفوري.\n• عند فتح التطبيق يظهر طلب أندرويد لاستثناء التطبيق من تحسين البطارية بضغطة واحدة.\n• إصلاحات وتحسينات عامة.",
   "apk": [
-    "https://mtb-tempmail-hub.onrender.com/update/13-TempMailGenerator-1.10.apk",
-    "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/13-TempMailGenerator-1.10.apk"
+    "https://mtb-tempmail-hub.onrender.com/update/15-TempMailGenerator-1.11.apk",
+    "https://raw.githubusercontent.com/mutab-toolsai/mtb-tempmail-hub/main/15-TempMailGenerator-1.11.apk"
   ],
   "minVersion": 11,
   "force": false
